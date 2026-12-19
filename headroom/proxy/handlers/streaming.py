@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from headroom.proxy.auth_mode import classify_client
+from headroom.proxy.codex_upload import encode_upload, update_rate
 from headroom.proxy.helpers import (
     RETRYABLE_OVERLOAD_STATUSES,
     jitter_delay_ms,
@@ -50,25 +51,6 @@ def _responses_failure_sse(state: dict[str, Any], code: str, message: str) -> by
     state["failure_status"] = 504 if code == "upstream_timeout" else 502
     data = json.dumps(responses_failure(code, message)).encode()
     return b"event: response.failed\ndata: " + data + b"\n\n"
-
-
-async def _encode_codex_upload(data: bytes, request_id: str) -> bytes:
-    """Try a single fresh frame before POST. No retries after a rejection."""
-    import zstandard
-
-    started = time.monotonic()
-    try:
-        encoded = await asyncio.to_thread(zstandard.ZstdCompressor(level=1).compress, data)
-    except zstandard.ZstdError as exc:
-        logger.warning("[%s] Codex upload compression failed error=%s", request_id, type(exc).__name__)
-        return data
-    if len(encoded) >= len(data):
-        return data
-    logger.info(
-        "[%s] Codex upload encoding=zstd json_bytes=%d wire_bytes=%d encode_ms=%.1f",
-        request_id, len(data), len(encoded), (time.monotonic() - started) * 1000,
-    )
-    return encoded
 
 
 def _usage_counter(value: Any) -> int | None:
@@ -139,6 +121,7 @@ def _parse_completion_tokens_from_sse_chunk(chunk_bytes: bytes) -> int | None:
 class StreamingMixin:
     """Mixin providing streaming response methods for HeadroomProxy."""
 
+    _codex_upload_mbps: float | None = None
     _mid_turn_queues: dict[str, asyncio.Queue] = {}
     _active_streams: set[str] = set()
 
@@ -1080,7 +1063,7 @@ class StreamingMixin:
         outcome_provider: str | None = None,
         waste_signals: dict[str, int] | None = None,
         session_key: str | None = None,
-        codex_zstd_input: bool = False,
+        codex_subscription: bool = False,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1126,7 +1109,7 @@ class StreamingMixin:
                 outcome_provider=outcome_provider,
                 waste_signals=waste_signals,
                 session_key=session_key,
-                codex_zstd_input=codex_zstd_input,
+                codex_subscription=codex_subscription,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1157,7 +1140,7 @@ class StreamingMixin:
         outcome_provider: str | None,
         waste_signals: dict[str, int] | None,
         session_key: str,
-        codex_zstd_input: bool = False,
+        codex_subscription: bool = False,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1255,17 +1238,20 @@ class StreamingMixin:
         )
         # Keep decoded bytes as the default. Only a stand explicitly opted
         # into the experiment may re-encode a large Codex subscription POST.
+        adaptive = False
         json_size = len(outbound_bytes)
         if (
             responses_post
-            and codex_zstd_input
-            and 1024**2 <= json_size <= 64 * 1024**2
+            and codex_subscription
             and os.getenv("HEADROOM_CODEX_HTTP_ZSTD") == "1"
         ):
             from headroom.providers.codex.responses import codex_responses_http_url
 
             if url == codex_responses_http_url():
-                outbound_bytes = await _encode_codex_upload(outbound_bytes, request_id)
+                adaptive = True
+                outbound_bytes = await encode_upload(
+                    outbound_bytes, request_id, self._codex_upload_mbps
+                )
                 if len(outbound_bytes) < json_size:
                     outbound_headers.pop("content-length", None)
                     outbound_headers["content-encoding"] = "zstd"
@@ -1275,18 +1261,22 @@ class StreamingMixin:
         wire_size = len(outbound_bytes)
         phase: str | None = None
         upload_started: float | None = None
+        upload_seconds: float | None = None
 
         async def trace_upload(name: str, _info: dict[str, Any]) -> None:
-            nonlocal phase, upload_started
+            nonlocal phase, upload_started, upload_seconds
             if name.endswith(".send_request_body.started"):
                 phase = "upload"
                 upload_started = time.monotonic()
             elif name.endswith(".send_request_body.complete"):
                 phase = "await_headers"
-                if upload_started is not None and json_size >= 1024**2:
+                if upload_started is None:
+                    return
+                upload_seconds = time.monotonic() - upload_started
+                if json_size >= 1024**2:
                     logger.info(
                         "[%s] Responses upload complete wire_bytes=%d upload_ms=%.1f",
-                        request_id, wire_size, (time.monotonic() - upload_started) * 1000,
+                        request_id, wire_size, upload_seconds * 1000,
                     )
 
         header_deadline = (
@@ -1312,6 +1302,7 @@ class StreamingMixin:
                     else:
                         phase = None
                         upload_started = None
+                        upload_seconds = None
                         _upstream_req.extensions.setdefault("trace", trace_upload)
                         remaining = header_deadline - time.monotonic()
                         if remaining <= 0:
@@ -1322,6 +1313,10 @@ class StreamingMixin:
                             )
                         except asyncio.TimeoutError:
                             raise httpx.ReadTimeout("Responses headers deadline reached") from None
+                    if adaptive and upload_seconds is not None and upstream_response.is_success:
+                        self._codex_upload_mbps = update_rate(
+                            self._codex_upload_mbps, wire_size, upload_seconds
+                        )
                     if _codex_wire_debug:
                         capture_codex_wire_debug(
                             "http_stream_upstream_response_headers",

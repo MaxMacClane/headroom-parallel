@@ -4044,7 +4044,7 @@ class OpenAIHandlerMixin:
         headers.pop("host", None)
         headers.pop("content-length", None)
         # Entity headers only describe the inbound wire representation.
-        input_encoding = headers.pop("content-encoding", "").strip().lower()
+        headers.pop("content-encoding", None)
         headers.pop("transfer-encoding", None)
         headers.pop("accept-encoding", None)
         tags = extract_tags(headers)
@@ -4589,7 +4589,7 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     memory_user_id=memory_user_id,
                     memory_request_ctx=memory_request_ctx,
-                    codex_zstd_input=is_chatgpt_auth and input_encoding in ("zstd", "zstandard"),
+                    codex_subscription=is_chatgpt_auth,
                     original_body_bytes=original_body_bytes,
                     body_mutated=body_mutation_tracker.mutated,
                     mutation_reasons=body_mutation_tracker.reasons,
