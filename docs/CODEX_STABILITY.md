@@ -4,6 +4,9 @@ This branch tracks a locally modified Headroom proxy. Read this page first when
 investigating a reconnect. The active installation may differ from Git. Check
 the running process and its profile before interpreting counters.
 
+See [R13](#r13-adaptive-zstandard) for the current experimental upload rule.
+The earlier R11 settings below describe the original implementation.
+
 ## Recovery points
 
 - Upstream base: `2a954b69b4355416fe31341d928c3b03588b660f`. The package
@@ -154,7 +157,7 @@ Base64 text used 144,994,113 bytes plain and 66,227,679 bytes encoded. All
 decoded bodies matched. Encoding took 32–121 ms including scheduling. Total
 loopback time was 228 ms plain and 227 ms encoded. The 54.3% byte reduction
 is specific to this synthetic mix. It is not a token saving or a prediction of
-real network latency. Upstream support remains unverified.
+real network latency. Upstream support was unverified at R11.
 
 ## Isolated verification on 2026-12-19
 
@@ -206,3 +209,107 @@ route with the flag off first. Check upload duration, time to headers, first
 event, terminal event, retry count and worker recovery. Stop on rejection or
 unexpected replay. Keep the running installation and its settings unchanged
 until that check is separately approved.
+
+## R13 Adaptive Zstandard
+
+The isolated branch starts at `37e6c795`. It changes only the opt-in streaming
+HTTP POST to the exact ChatGPT Codex Responses URL on the subscription route.
+Keep `HEADROOM_CODEX_HTTP_ZSTD` unset or set it to `0` to disable it. Set it
+to `1` only when starting a test process. Restart that process without the flag
+to roll back. This flag has different eligibility rules on R11 and R12.
+
+### What Codex sends
+
+The [Codex HTTP client](https://github.com/openai/codex/blob/rust-v0.179.0-alpha.5.1/codex-rs/core/src/client.rs#L2251-L2260)
+checks request compression, backend authentication and
+[the provider name](https://github.com/openai/codex/blob/rust-v0.179.0-alpha.5.1/codex-rs/model-provider-info/src/lib.rs#L727-L729).
+The name must match [OpenAI](https://github.com/openai/codex/blob/rust-v0.179.0-alpha.5.1/codex-rs/model-provider-info/src/lib.rs#L86)
+exactly. There is no size test in that decision. Accept-Encoding describes
+acceptable replies. Content-Encoding describes the body being sent.
+
+All 672 historical incoming Codex POSTs of at least 20,000,000 bytes examined
+had no Content-Encoding, including 271 from 0.179.0-alpha.5.1. A separate
+Codex CLI 0.179.0 loopback test used an ephemeral profile, synthetic ChatGPT
+auth and the same local base URL. With the provider named
+`OpenAI via Headroom proxy`, all three requests were plain, up to 21,167,442
+bytes. With the provider named `OpenAI`, all three used Zstandard, including
+the smallest 32,861-byte JSON. Repeated synthetic instructions in
+`model_instructions_file` allowed testing beyond a single message's size limit.
+Leave the installed provider name unchanged. The hop to ChatGPT has its own
+encoding decision after semantic compression.
+
+### Selection and diagnostics
+
+1. Serialize the final JSON once. Keep the original decoded bytes if unchanged.
+   Skip bodies above 64 MiB. Start at 100 Mbps and a 128 KiB minimum. Below
+   50 Mbps lower the minimum to 64 KiB. Skip work if even saving every byte
+   could not save 1 ms.
+2. At 256 KiB or more, test three 4 KiB slices from the start, middle and end.
+   Reject samples saving under 20%. A heterogeneous body can be misclassified.
+3. Encode the entire candidate at level 1 off the event loop. Require at least
+   20% fewer bytes and at least 1 ms estimated net benefit. Compute milliseconds
+   as `8 * saved_bytes / (1000 * Mbps) - elapsed_ms`, including scheduling and
+   sampling. A local codec failure falls back to the original bytes. Forward
+   HTTP 415 without replaying the POST.
+4. Update the in-process estimate only after a 2xx response and a completed
+   local body write of at least 256 KiB on the wire. The first sample sets
+   the rate. Later samples carry 25% weight. Socket buffering, multiplexing
+   and changing VPN conditions limit its accuracy. Local write completion
+   does not prove delivery.
+5. For candidates correlate `json_bytes`, `wire_bytes`, `encode_ms`,
+   `rate_mbps` and `decision` with the request ID, upload phase, headers and
+   terminal SSE event. Include bypassed requests when measuring total savings.
+   The wire stage does not change the semantic result, token counts, cache
+   keys or WebSocket frames.
+
+### Reproduction and observations
+
+Run the following commands in the isolated checkout with its test environment active.
+
+```sh
+python -m pytest -o addopts= -q tests/test_codex_wire_zstd.py
+python benchmarks/codex_upload.py
+PYTHONPATH=. python benchmarks/codex_upload.py --paced
+```
+
+The first benchmark measures level 1 on four synthetic payload families,
+4 KiB to 4 MiB, one or five concurrent workers. With five simultaneous 64 KiB
+bodies, Base64 saved 24.7% at 0.198 ms p95, mixed data saved 62.2% at 0.214 ms,
+and random printable data saved only 17.2%. For 32 KiB Base64 the modeled net
+benefit at 100 Mbps was 0.46 ms. Sixty historical large local writes had
+a median effective rate near 2.1 Mbps.
+
+The paced benchmark adds a transfer delay on loopback. It does not reproduce
+TCP congestion or actual provider latency. At 100 Mbps the preliminary 64 KiB
+trial sometimes spent more time encoding than it saved. The final rule gave
+these median times from three pairs using Base64.
+
+| Simulated rate | JSON | Plain | Adaptive | Selected body |
+|---|---:|---:|---:|---:|
+| 2.1 Mbps | 64 KiB | 251.00 ms | 192.10 ms | 49,330 B |
+| 2.1 Mbps | 128 KiB | 502.25 ms | 378.92 ms | 98,612 B |
+| 100 Mbps | 64 KiB | 6.82 ms | 6.80 ms | 65,536 B |
+| 100 Mbps | 128 KiB | 12.96 ms | 10.76 ms | 98,612 B |
+
+The R12 five-session fixture was repeated with plain input and alternating
+identity and Zstandard replies from a stub. Five real Codex CLI processes per
+run received one completion each. The local ONNX model ran with five slots
+and five workers. The longest turns were 29.62 s plain and 29.64 s adaptive.
+Maximum scheduling lag was 2.714 s and 2.644 s. Both runs drained all streams
+and workers. These repetitive contexts are useful for stress testing only.
+
+An isolated proxy also sent synthetic prompts through the real ChatGPT
+subscription endpoint. A plain gpt-5.4 control returned 400 and the pair
+stopped there. Two pairs with the configured model succeeded. With the final
+threshold, the same 149,367-byte JSON size resulted in 149,367 plain bytes
+or 11,680 Zstandard bytes. The local write spans were 204.4 ms and 1.5 ms.
+Both returned HTTP 200, the expected text and a completed Codex turn.
+Responses were identity even when compression was accepted. Fragmented
+identity, gzip and Zstandard replies were verified separately with mocks.
+No automatic replay was needed. These small paired checks with repetitive
+padding prove compatibility only. A live five-session load, typical savings,
+cache hit rates and recurrence of long timeouts remain unmeasured.
+
+The selected regression suites passed 504 tests with the local profile and
+501 under defaults. Each skipped 14 API-key cases and one pending WebSocket
+performance fixture. Deployment and port changes remain separate decisions.
