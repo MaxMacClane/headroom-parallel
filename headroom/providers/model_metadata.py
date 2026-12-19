@@ -45,6 +45,7 @@ async def handle_model_metadata_endpoint(
         proxy.http_client,
         request,
         endpoint.upstream_path,
+        registry_cache=getattr(proxy, "codex_model_registry_cache", None),
     )
     if chatgpt_response is not None:
         return chatgpt_response

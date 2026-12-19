@@ -28,6 +28,7 @@ def test_handle_model_metadata_endpoint_returns_chatgpt_response_when_present(mo
         http_client,
         request: Request,
         upstream_path: str,
+        **kwargs,
     ) -> Response:
         return JSONResponse({"client": http_client, "upstream_path": upstream_path})
 
@@ -55,7 +56,7 @@ def test_handle_model_metadata_endpoint_returns_chatgpt_response_when_present(mo
 
 
 def test_handle_model_metadata_endpoint_falls_back_to_selected_provider(monkeypatch) -> None:
-    async def fake_chatgpt_metadata(http_client, request: Request, upstream_path: str) -> None:
+    async def fake_chatgpt_metadata(http_client, request: Request, upstream_path: str, **kwargs) -> None:
         return None
 
     calls: list[tuple[str, str, str]] = []

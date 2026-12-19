@@ -376,3 +376,50 @@ def test_explicit_None_resolves_to_auto_source() -> None:
     with TestClient(app) as client:
         r = client.get("/health")
         assert r.json()["runtime"]["compression_executor"]["source"] == "auto"
+
+
+def test_pending_work_is_bounded_and_executor_recovers():
+    proxy = _make_proxy(1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def occupy():
+        started.set()
+        assert release.wait(2)
+        raise ValueError("synthetic backend failure")
+
+    async def exercise():
+        active = asyncio.create_task(proxy._run_compression_in_executor(occupy, timeout=2))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            queued = asyncio.create_task(
+                proxy._run_compression_in_executor(
+                    lambda: pytest.fail("abandoned job ran"), timeout=2
+                )
+            )
+            await asyncio.sleep(0)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            for _ in range(10):
+                with pytest.raises(asyncio.TimeoutError, match="queue full"):
+                    await proxy._run_compression_in_executor(
+                        lambda: pytest.fail("extra job ran"), timeout=1
+                    )
+            assert proxy._compression_pending == 2
+            assert proxy._compression_in_flight == 1
+            assert proxy._compression_queue_rejections == 10
+        finally:
+            release.set()
+            with pytest.raises(ValueError, match="backend failure"):
+                await active
+        assert (
+            await proxy._run_compression_in_executor(lambda: "recovered", timeout=1) == "recovered"
+        )
+        assert proxy._compression_pending == proxy._compression_in_flight == 0
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        proxy._compression_executor.shutdown(wait=True)
+        proxy._background_compression_executor.shutdown(wait=True)

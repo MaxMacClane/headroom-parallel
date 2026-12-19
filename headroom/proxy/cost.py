@@ -710,9 +710,13 @@ class CostTracker:
             return None
 
         try:
+            from headroom.pricing.litellm_model_resolution import has_token_price
             from headroom.pricing.litellm_pricing import resolve_litellm_model
 
             resolved_model = resolve_litellm_model(model)
+            # Unknown tariffs must not trigger provider inference or a fabricated charge.
+            if not has_token_price(litellm.model_cost.get(resolved_model)):
+                return None
 
             # litellm.cost_per_token handles all token types natively:
             # prompt_tokens at input rate, cache_read at ~10%, cache_creation at ~125%

@@ -167,34 +167,9 @@ def _resolve_litellm_model(model: str) -> str:
     if litellm is None:
         return model
 
-    try:
-        litellm.cost_per_token(model=model, prompt_tokens=1, completion_tokens=0)
-        return model
-    except Exception:
-        pass
+    from headroom.pricing.litellm_model_resolution import registered_model_key
 
-    prefixes = {
-        "claude-": "anthropic/",
-        "gpt-": "openai/",
-        "o1-": "openai/",
-        "o3-": "openai/",
-        "o4-": "openai/",
-        "gemini-": "google/",
-    }
-    for pattern, prefix in prefixes.items():
-        if model.startswith(pattern):
-            candidate = f"{prefix}{model}"
-            try:
-                litellm.cost_per_token(
-                    model=candidate,
-                    prompt_tokens=1,
-                    completion_tokens=0,
-                )
-                return candidate
-            except Exception:
-                break
-
-    return model
+    return registered_model_key(model, litellm.model_cost)
 
 
 def _estimate_compression_savings_usd(model: str, tokens_saved: int) -> float:

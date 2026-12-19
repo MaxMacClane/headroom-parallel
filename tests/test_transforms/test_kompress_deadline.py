@@ -80,3 +80,10 @@ def test_compress_partial_run_keeps_processed_head_plus_verbatim_tail(monkeypatc
     # chunk 1 tripped the deadline -> its words kept verbatim (w10..w19 all present)
     for i in range(10, 20):
         assert f"w{i}" in out
+
+
+def test_unchanged_tail_preserves_whitespace():
+    original = "drop keep\n    code_line()\t # trailing\r\n"
+    assert kc._join_with_unchanged_tail(original, "keep", 2) == (
+        "keep\n    code_line()\t # trailing\r\n"
+    )

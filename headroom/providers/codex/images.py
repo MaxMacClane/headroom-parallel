@@ -12,6 +12,7 @@ from fastapi.responses import Response
 from starlette.requests import ClientDisconnect
 
 from headroom.proxy.helpers import _strip_internal_headers
+from headroom.proxy.transport_retry import transport_phase
 
 from .endpoints import codex_backend_url
 from .headers import drop_header
@@ -86,6 +87,8 @@ async def handle_chatgpt_codex_images(
     if not is_chatgpt_auth:
         return None
 
+    request_id = getattr(request.state, "headroom_inbound_id", None)
+    operation = sub_path if sub_path in {"generations", "edits"} else "unknown"
     try:
         body = await request.body()
     except ClientDisconnect:
@@ -107,5 +110,11 @@ async def handle_chatgpt_codex_images(
             headers=sanitize_codex_image_response_headers(resp.headers),
         )
     except Exception as exc:
-        logger.error("Passthrough /v1/images/%s failed: %s", sub_path, exc)
+        logger.error(
+            "[%s] Codex images operation=%s phase=%s error=%s",
+            request_id,
+            operation,
+            transport_phase(exc, "forward"),
+            type(exc).__name__,
+        )
         return codex_image_forward_error_response()

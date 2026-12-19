@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from headroom.pricing.litellm_model_resolution import (
+    has_token_price,
     pricing_lookup_candidates,
-    resolve_litellm_model_name,
+    registered_model_key,
 )
 
 # litellm calls `dotenv.load_dotenv()` during its own import, which loads
@@ -42,30 +43,19 @@ _resolved_model_cache: dict[str, str] = {}
 
 
 def resolve_litellm_model(model: str) -> str:
-    """Resolve model name to one LiteLLM recognizes, adding provider prefix if needed.
-    Results are cached per model name to avoid blocking the event loop
-    with repeated synchronous litellm lookups.
-    """
+    """Cache resolved tariff keys, allowing newly registered tariffs after a miss."""
     if model in _resolved_model_cache:
         return _resolved_model_cache[model]
     resolved = _resolve_litellm_model_uncached(model)
-    _resolved_model_cache[model] = resolved
+    if resolved != model or (LITELLM_AVAILABLE and has_token_price(litellm.model_cost.get(model))):
+        _resolved_model_cache[model] = resolved
     return resolved
 
 
 def _resolve_litellm_model_uncached(model: str) -> str:
-    """Uncached resolution — called once per unique model name."""
     if not LITELLM_AVAILABLE:
         return model
-
-    def is_known_model(candidate: str) -> bool:
-        try:
-            litellm.cost_per_token(model=candidate, prompt_tokens=1, completion_tokens=0)
-            return True
-        except Exception:
-            return False
-
-    return resolve_litellm_model_name(model, is_known_model)
+    return registered_model_key(model, litellm.model_cost)
 
 
 def _register_minimax_pricing() -> None:

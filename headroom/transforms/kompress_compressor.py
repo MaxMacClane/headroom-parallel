@@ -23,6 +23,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Literal
 
 from ..config import TransformResult
@@ -33,6 +34,8 @@ from ..onnx_runtime import (
 )
 from ..tokenizer import Tokenizer
 from .base import Transform
+
+from .compression_budget import compression_time_remaining
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +133,8 @@ _kompress_lock = threading.Lock()
 _execution_semaphores: dict[str, threading.BoundedSemaphore] = {}
 _execution_semaphores_lock = threading.Lock()
 _execution_metrics_lock = threading.Lock()
+_execution_active = 0
+_execution_peak = 0
 _execution_skip_counters: dict[str, int] = {
     "timeout": 0,
 }
@@ -168,36 +173,50 @@ def _acquire_execution_slot(
     *,
     timeout_seconds: float | None,
 ) -> tuple[threading.BoundedSemaphore | None, float]:
+    global _execution_active, _execution_peak
     semaphore = _execution_semaphore(backend, device_type)
     start = time.perf_counter()
     if timeout_seconds is None:
-        semaphore.acquire()
-        wait_ms = (time.perf_counter() - start) * 1000.0
-        return semaphore, wait_ms
-
-    acquired = semaphore.acquire(blocking=False)
-    if not acquired and timeout_seconds > 0:
-        acquired = semaphore.acquire(timeout=timeout_seconds)
-    elif not acquired and timeout_seconds == 0:
-        acquired = False
+        acquired = semaphore.acquire()
+    else:
+        acquired = semaphore.acquire(blocking=False)
+        if not acquired and timeout_seconds > 0:
+            acquired = semaphore.acquire(timeout=timeout_seconds)
 
     wait_ms = (time.perf_counter() - start) * 1000.0
-    if not acquired:
-        with _execution_metrics_lock:
-            _execution_skip_counters["timeout"] += 1
-            _execution_wait_seconds_total["timeout"] += wait_ms / 1000.0
-        return None, wait_ms
+    with _execution_metrics_lock:
+        if acquired:
+            _execution_active += 1
+            _execution_peak = max(_execution_peak, _execution_active)
+            return semaphore, wait_ms
+        _execution_skip_counters["timeout"] += 1
+        _execution_wait_seconds_total["timeout"] += wait_ms / 1000.0
+        skips = _execution_skip_counters["timeout"]
+    if skips == 1 or skips % 100 == 0:
+        logger.warning(
+            "Kompress execution saturated wait_ms=%.2f backend=%s device=%s skips_total=%d",
+            wait_ms, backend, device_type, skips,
+        )
+    return None, wait_ms
 
-    return semaphore, wait_ms
+
+def _release_execution_slot(semaphore: threading.BoundedSemaphore) -> None:
+    global _execution_active
+    with _execution_metrics_lock:
+        semaphore.release()
+        _execution_active -= 1
 
 
 def get_kompress_execution_stats() -> dict[str, int | float]:
     """Return execution-acquire observability counters."""
+    wait_budget_ms = int(_execution_wait_budget_seconds() * 1000)
     with _execution_metrics_lock:
         return {
-            "execution_acquire_timeout_ms": int(_execution_wait_budget_seconds() * 1000),
+            "execution_acquire_timeout_ms": wait_budget_ms,
             "execution_timeout_skips_total": _execution_skip_counters["timeout"],
             "execution_wait_seconds_total": _execution_wait_seconds_total["timeout"],
+            "execution_slots_in_use": _execution_active,
+            "execution_slots_peak": _execution_peak,
         }
 
 
@@ -674,14 +693,14 @@ def _validate_pytorch_device(model: Any, tokenizer: Any, device: str) -> None:
     )
     input_ids = encoding["input_ids"].to(device)
     attention_mask = encoding["attention_mask"].to(device)
-    semaphore, _wait_ms = _acquire_execution_slot(
+    semaphore, _ = _acquire_execution_slot(
         "pytorch",
         device,
         timeout_seconds=None,
     )
     assert semaphore is not None
     with contextlib.ExitStack() as stack:
-        stack.callback(semaphore.release)
+        stack.callback(_release_execution_slot, semaphore)
         scores = model.get_scores(input_ids, attention_mask)
         _ = scores[0].detach().cpu()
 
@@ -802,6 +821,7 @@ def unload_kompress_model(model_id: str | None = None) -> bool:
 
 _download_threads: dict[str, threading.Thread] = {}
 _download_threads_lock = threading.Lock()
+_download_errors: dict[str, str] = {}
 
 
 def _background_download(model_id: str, device: str) -> None:
@@ -809,8 +829,24 @@ def _background_download(model_id: str, device: str) -> None:
         logger.info("Kompress: downloading model %s in the background ...", model_id)
         _load_kompress(model_id, device, allow_download=True)
         logger.info("Kompress: background model download complete for %s", model_id)
-    except Exception as exc:
-        logger.warning("Kompress: background model download failed for %s: %s", model_id, exc)
+    except Exception as error:
+        error_type = type(error).__name__
+        with _download_threads_lock:
+            _download_errors[model_id] = error_type
+        logger.warning("Kompress background load failed model=%s error=%s", model_id, error_type)
+
+
+def get_local_kompress_status() -> dict[str, str | None]:
+    """Read the default model state without loading it or waiting on its model lock."""
+    with _download_threads_lock:
+        cached = _kompress_cache.get(HF_MODEL_ID)
+        if cached is not None:
+            return {"state": "loaded", "backend": cached[2], "error": None}
+        thread = _download_threads.get(HF_MODEL_ID)
+        if thread is not None and thread.is_alive():
+            return {"state": "loading", "backend": None, "error": None}
+        error = _download_errors.get(HF_MODEL_ID)
+        return {"state": "error" if error else "deferred", "backend": None, "error": error}
 
 
 def ensure_background_download(model_id: str = HF_MODEL_ID, device: str = "auto") -> None:
@@ -836,6 +872,7 @@ def ensure_background_download(model_id: str = HF_MODEL_ID, device: str = "auto"
             name=f"kompress-download-{model_id.replace('/', '-')}",
             daemon=True,
         )
+        _download_errors.pop(model_id, None)
         _download_threads[model_id] = thread
         thread.start()
 
@@ -929,6 +966,13 @@ def store_kompress_in_ccr(original: str, compressed: str, original_tokens: int) 
         return cache_key
     except Exception:
         return None
+
+
+def _join_with_unchanged_tail(content: str, compressed_head: str, tail_start: int) -> str:
+    if tail_start == 0:
+        return content
+    previous = next(islice(re.finditer(r"\S+", content), tail_start - 1, None))
+    return compressed_head + content[previous.end():]
 
 
 class KompressCompressor(Transform):
@@ -1055,18 +1099,21 @@ class KompressCompressor(Transform):
             kept_ids: set[int] = set()
             inference_ms = 0.0
             chunk_count = 0
+            tail_start = n_words
             t_deadline = time.perf_counter()
 
             for chunk_start in range(0, n_words, max_chunk_words):
-                if deadline_s and (time.perf_counter() - t_deadline) > deadline_s:
+                remaining = compression_time_remaining()
+                if remaining == 0 or (
+                    deadline_s > 0 and time.perf_counter() - t_deadline >= deadline_s
+                ):
                     # Keep everything from here on verbatim and stop: a partial
                     # compression that returns NOW beats a full one that leaks a
                     # non-preemptible worker for minutes (#1171).
-                    kept_ids.update(range(chunk_start, n_words))
-                    logger.warning(
-                        "Kompress hit %.1fs deadline after %d/%d words (%d chunks done); "
-                        "kept remainder verbatim to free the request thread (#1171)",
-                        deadline_s,
+                    tail_start = chunk_start
+                    logger.info(
+                        "Kompress stopped reason=%s words_processed=%d words_total=%d chunks=%d",
+                        "request_deadline" if remaining == 0 else "unit_deadline",
                         chunk_start,
                         n_words,
                         chunk_count,
@@ -1095,24 +1142,20 @@ class KompressCompressor(Transform):
                     input_ids = input_ids.to(device)
                     attention_mask = attention_mask.to(device)
 
-                semaphore, _wait_ms = _acquire_execution_slot(
+                semaphore, _ = _acquire_execution_slot(
                     backend,
                     device_type,
-                    timeout_seconds=_execution_wait_budget_seconds(),
+                    timeout_seconds=(
+                        min(_execution_wait_budget_seconds(), remaining)
+                        if remaining is not None
+                        else _execution_wait_budget_seconds()
+                    ),
                 )
                 if semaphore is None:
-                    logger.warning(
-                        "Kompress execution saturated after %.2fms; skipping chunk=%d "
-                        "for backend=%s device=%s after deadline path",
-                        _wait_ms,
-                        chunk_start,
-                        backend,
-                        device_type,
-                    )
                     return self._passthrough(content, n_words)
 
                 with contextlib.ExitStack() as stack:
-                    stack.callback(semaphore.release)
+                    stack.callback(_release_execution_slot, semaphore)
                     inference_started = time.perf_counter()
                     if target_ratio is not None:
                         scores = model.get_scores(input_ids, attention_mask)
@@ -1170,7 +1213,9 @@ class KompressCompressor(Transform):
 
             compressed_words = [words[w] for w in sorted(kept_ids) if w < n_words]
             compressed = " ".join(compressed_words)
-            compressed_count = len(compressed_words)
+            if tail_start < n_words:
+                compressed = _join_with_unchanged_tail(content, compressed, tail_start)
+            compressed_count = len(compressed_words) + n_words - tail_start
             ratio = compressed_count / n_words if n_words else 1.0
 
             result = KompressResult(
@@ -1364,7 +1409,12 @@ class KompressCompressor(Transform):
         kept_ids_per_text: dict[int, set[int]] = {i: set() for i in range(n) if results[i] is None}
         inference_ms = 0.0
 
+        tail_starts: dict[int, int] = {}
         for batch_start in range(0, len(chunk_queue), batch_size):
+            if compression_time_remaining() == 0:
+                for text_idx, chunk_start, _, _ in chunk_queue[batch_start:]:
+                    tail_starts.setdefault(text_idx, chunk_start)
+                break
             batch = chunk_queue[batch_start : batch_start + batch_size]
             batch_word_lists = [c[2] for c in batch]
 
@@ -1388,17 +1438,12 @@ class KompressCompressor(Transform):
                     attention_mask = attention_mask.to(device)
 
                 # Single forward pass for all chunks in this batch.
-                semaphore, wait_ms = _acquire_execution_slot(
+                semaphore, _ = _acquire_execution_slot(
                     backend,
                     device_type,
                     timeout_seconds=_execution_wait_budget_seconds(),
                 )
                 if semaphore is None:
-                    logger.warning(
-                        "Kompress execution saturated at batch start after %.2fms; "
-                        "passing through remaining batch inputs",
-                        wait_ms,
-                    )
                     for text_idx, _, _, _ in batch:
                         if results[text_idx] is None:
                             results[text_idx] = self._passthrough(
@@ -1408,7 +1453,7 @@ class KompressCompressor(Transform):
                     continue
 
                 with contextlib.ExitStack() as stack:
-                    stack.callback(semaphore.release)
+                    stack.callback(_release_execution_slot, semaphore)
                     inference_started = time.perf_counter()
                     scores = model.get_scores(input_ids, attention_mask)
                     inference_ms += (time.perf_counter() - inference_started) * 1000
@@ -1472,7 +1517,10 @@ class KompressCompressor(Transform):
 
             compressed_words = [words[w] for w in sorted(kept_ids) if w < n_words]
             compressed = " ".join(compressed_words)
-            compressed_count = len(compressed_words)
+            tail_start = tail_starts.get(text_idx, n_words)
+            if tail_start < n_words:
+                compressed = _join_with_unchanged_tail(content, compressed, tail_start)
+            compressed_count = len(compressed_words) + n_words - tail_start
             comp_ratio = compressed_count / n_words if n_words else 1.0
 
             result = KompressResult(

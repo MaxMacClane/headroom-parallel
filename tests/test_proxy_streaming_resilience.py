@@ -86,12 +86,9 @@ class TestModelResolutionCaching:
             patch("headroom.pricing.litellm_pricing.LITELLM_AVAILABLE", True),
             patch("headroom.pricing.litellm_pricing.litellm") as mock_litellm,
         ):
-            # First call (bare name) fails, second call (prefixed) succeeds
-            mock_litellm.cost_per_token.side_effect = [
-                Exception("Unknown model"),  # bare "claude-opus-4-6"
-                (0.001, 0.002),  # "anthropic/claude-opus-4-6"
-            ]
-
+            mock_litellm.model_cost = {
+                "anthropic/claude-opus-4-6": {"input_cost_per_token": 0.001}
+            }
             result = lp._resolve_litellm_model_uncached("claude-opus-4-6")
             assert result == "anthropic/claude-opus-4-6"
 
@@ -103,11 +100,9 @@ class TestModelResolutionCaching:
             patch("headroom.pricing.litellm_pricing.LITELLM_AVAILABLE", True),
             patch("headroom.pricing.litellm_pricing.litellm") as mock_litellm,
         ):
-            mock_litellm.cost_per_token.side_effect = [
-                Exception("Unknown model"),
-                (0.001, 0.002),
-            ]
-
+            mock_litellm.model_cost = {
+                "openai/gpt-4o": {"input_cost_per_token": 0.001}
+            }
             result = lp._resolve_litellm_model_uncached("gpt-4o")
             assert result == "openai/gpt-4o"
 
@@ -119,11 +114,9 @@ class TestModelResolutionCaching:
             patch("headroom.pricing.litellm_pricing.LITELLM_AVAILABLE", True),
             patch("headroom.pricing.litellm_pricing.litellm") as mock_litellm,
         ):
-            mock_litellm.cost_per_token.side_effect = [
-                Exception("Unknown model"),
-                (0.001, 0.002),
-            ]
-
+            mock_litellm.model_cost = {
+                "google/gemini-1.5-pro": {"input_cost_per_token": 0.001}
+            }
             result = lp._resolve_litellm_model_uncached("gemini-1.5-pro")
             assert result == "google/gemini-1.5-pro"
 
@@ -135,7 +128,7 @@ class TestModelResolutionCaching:
             patch("headroom.pricing.litellm_pricing.LITELLM_AVAILABLE", True),
             patch("headroom.pricing.litellm_pricing.litellm") as mock_litellm,
         ):
-            mock_litellm.cost_per_token.side_effect = Exception("Unknown model")
+            mock_litellm.model_cost = {}
 
             result = lp._resolve_litellm_model_uncached("totally-unknown-model-xyz")
             assert result == "totally-unknown-model-xyz"
@@ -156,8 +149,10 @@ class TestModelResolutionCaching:
             patch("headroom.pricing.litellm_pricing.LITELLM_AVAILABLE", True),
             patch("headroom.pricing.litellm_pricing.litellm") as mock_litellm,
         ):
-            mock_litellm.cost_per_token.return_value = (0.001, 0.002)
-
+            mock_litellm.model_cost = {
+                "claude-3-5-sonnet-20241022": {"input_cost_per_token": 0.001},
+                "claude-sonnet-4-20250514": {"input_cost_per_token": 0.001},
+            }
             result = lp._resolve_litellm_model_uncached("claude-3-5-sonnet-20241022")
             assert result == "claude-3-5-sonnet-20241022"
 
@@ -520,6 +515,7 @@ class TestConcurrentSessionSafety:
         ):
             mock_litellm.cost_per_token.return_value = (0.001, 0.002)
             mock_litellm.get_model_info.return_value = {}
+            mock_cost_litellm.model_cost = {"openai/gpt-4o": {"input_cost_per_token": 0.001}}
             mock_cost_litellm.cost_per_token.return_value = (0.001, 0.002)
             mock_cost_litellm.get_model_info.return_value = {}
 
@@ -572,6 +568,7 @@ class TestCostTrackingAccuracy:
                     input_cost += cache_write * model_info.get("cache_creation_input_token_cost", 0)
                 return (input_cost, output_cost)
 
+            mock_litellm.model_cost = {"gpt-4o": {"input_cost_per_token": 0.00001}}
             mock_litellm.cost_per_token.side_effect = mock_cost
             mock_litellm.get_model_info.return_value = {
                 "cache_read_input_token_cost": 0.000001,  # 10% of input
@@ -605,6 +602,7 @@ class TestCostTrackingAccuracy:
             patch("headroom.proxy.cost.LITELLM_AVAILABLE", True),
             patch("headroom.proxy.cost.litellm") as mock_litellm,
         ):
+            mock_litellm.model_cost = {"gpt-4o": {"input_cost_per_token": 0.00001}}
             mock_litellm.cost_per_token.side_effect = (
                 lambda model, prompt_tokens, completion_tokens, **kwargs: (
                     prompt_tokens * 0.00001,

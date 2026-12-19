@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
+import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -220,54 +224,155 @@ def normalize_codex_registry_headers(headers: Mapping[str, str]) -> dict[str, st
     return upstream_headers
 
 
+ModelEntries = tuple[dict[str, Any], ...]
+
+
+async def _fetch_registry(
+    http_client: CodexModelRegistryHttpClient,
+    headers: Mapping[str, str],
+    version: str,
+    options: CodexModelRegistryOptions,
+) -> tuple[ModelEntries | None, bool]:
+    """Return the registry and whether a previous result is safe to reuse."""
+    url = codex_backend_url("models", f"client_version={quote(version, safe='')}")
+    try:
+        response = await asyncio.wait_for(
+            http_client.get(url, headers=headers, timeout=options.timeout_seconds),
+            timeout=options.timeout_seconds,
+        )
+        if not 200 <= response.status_code < 300:
+            logger.warning("Codex model registry fetch failed status=%d", response.status_code)
+            return None, response.status_code not in {401, 403}
+        data = response.json()
+    except Exception as error:
+        logger.warning("Codex model registry fetch failed error=%s", type(error).__name__)
+        return None, True
+
+    models = data.get("models") if isinstance(data, dict) else None
+    entries = (
+        tuple(
+            entry
+            for entry in models
+            if isinstance(entry, dict)
+            and isinstance(entry.get("slug"), str)
+            and entry["slug"].strip()
+        )
+        if isinstance(models, list)
+        else ()
+    )
+    if not entries:
+        logger.warning("Codex model registry response has no valid models")
+        return None, True
+    logger.info("Fetched %d Codex models from upstream model registry", len(entries))
+    return entries, True
+
+
+@dataclass
+class _RegistryEntry:
+    models: ModelEntries | None = None
+    fresh_until: float = 0.0
+    refresh_after: float = 0.0
+    stale_until: float = 0.0
+    refresh: asyncio.Task[None] | None = None
+
+
+class CodexModelRegistryCache:
+    """Process-local cache partitioned by credentials and Codex version."""
+
+    _CAPACITY = 32
+    _FRESH_SECONDS = 300
+    _STALE_SECONDS = 3600
+    _FAILURE_DELAY_SECONDS = 30
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[bytes, _RegistryEntry] = OrderedDict()
+
+    async def get(
+        self,
+        http_client: CodexModelRegistryHttpClient,
+        headers: Mapping[str, str],
+        requested_client_version: str | None,
+    ) -> tuple[ModelEntries | None, str]:
+        options = CodexModelRegistryOptions()
+        version = codex_client_version(requested_client_version, options)
+        headers = normalize_codex_registry_headers(headers)
+        # Partition by identity and client capabilities, ignoring per-request
+        # correlation headers so concurrent list/detail calls can share a fetch.
+        scope = {
+            "authorization",
+            "chatgpt-account-id",
+            "cookie",
+            "openai-organization",
+            "openai-project",
+            "originator",
+            "user-agent",
+        }
+        identity = json.dumps(
+            [
+                version,
+                sorted((k.lower(), v) for k, v in headers.items() if k.lower() in scope),
+            ]
+        )
+        key = hashlib.sha256(identity.encode()).digest()
+        entry = self._entries.get(key)
+        if entry is None:
+            if len(self._entries) >= self._CAPACITY:
+                evict = next(
+                    (key for key, item in self._entries.items() if item.refresh is None), None
+                )
+                if evict is None:
+                    return None, "fallback"
+                del self._entries[evict]
+            entry = self._entries[key] = _RegistryEntry()
+        self._entries.move_to_end(key)
+        if entry.refresh is None and time.monotonic() >= entry.refresh_after:
+            entry.refresh = asyncio.create_task(
+                self._refresh(entry, http_client, headers, version, options)
+            )
+        if entry.refresh is not None:
+            await asyncio.shield(entry.refresh)
+        if entry.models is None or time.monotonic() >= entry.stale_until:
+            entry.models = None
+            return None, "fallback"
+        source = "fresh" if time.monotonic() < entry.fresh_until else "stale"
+        return entry.models, source
+
+    async def _refresh(self, entry, http_client, headers, version, options) -> None:
+        try:
+            models, allow_stale = await _fetch_registry(http_client, headers, version, options)
+            now = time.monotonic()
+            if models is not None:
+                entry.models = models
+                entry.fresh_until = entry.refresh_after = now + self._FRESH_SECONDS
+                entry.stale_until = now + self._STALE_SECONDS
+            else:
+                if not allow_stale:
+                    entry.models = None
+                entry.refresh_after = now + self._FAILURE_DELAY_SECONDS
+        finally:
+            entry.refresh = None
+
+    async def aclose(self) -> None:
+        refreshes = [entry.refresh for entry in self._entries.values() if entry.refresh]
+        for refresh in refreshes:
+            refresh.cancel()
+        await asyncio.gather(*refreshes, return_exceptions=True)
+        self._entries.clear()
+
+
 async def fetch_chatgpt_codex_model_entries(
     http_client: CodexModelRegistryHttpClient,
     headers: Mapping[str, str],
     requested_client_version: str | None,
     options: CodexModelRegistryOptions = CodexModelRegistryOptions(),
-) -> tuple[dict[str, Any], ...] | None:
-    """Fetch Codex model metadata from ChatGPT, returning None when fallback should apply."""
-    client_version = codex_client_version(requested_client_version, options)
-    upstream_headers = normalize_codex_registry_headers(headers)
-    url = codex_backend_url("models", f"client_version={quote(client_version, safe='')}")
-    try:
-        resp = await http_client.get(
-            url,
-            headers=upstream_headers,
-            timeout=options.timeout_seconds,
-        )
-        if resp.status_code >= 400:
-            logger.warning(
-                "Codex model registry fetch failed: HTTP %s: %s",
-                resp.status_code,
-                resp.text[:300],
-            )
-            return None
-
-        data = resp.json()
-        models_raw = data.get("models") if isinstance(data, dict) else None
-        if not isinstance(models_raw, list):
-            logger.warning("Codex model registry response did not contain models[]")
-            return None
-
-        model_entries = tuple(
-            codex_model_registry_entry(slug, entry)
-            for entry in models_raw
-            if isinstance(entry, dict)
-            for slug in (entry.get("slug"),)
-            if isinstance(slug, str) and slug
-        )
-        if not model_entries:
-            logger.warning("Codex model registry returned no model slugs")
-            return None
-
-        model_ids = [entry["slug"] for entry in model_entries]
-        logger.info("Fetched %d Codex models from upstream model registry", len(model_entries))
-        logger.debug("Fetched Codex model IDs from upstream model registry: %s", model_ids)
-        return model_entries
-    except Exception:
-        logger.exception("Codex model registry fetch failed")
-        return None
+) -> ModelEntries | None:
+    entries, _ = await _fetch_registry(
+        http_client,
+        normalize_codex_registry_headers(headers),
+        codex_client_version(requested_client_version, options),
+        options,
+    )
+    return entries
 
 
 async def fetch_chatgpt_codex_model_ids(
@@ -334,6 +439,8 @@ async def handle_chatgpt_model_metadata(
     http_client: CodexModelRegistryHttpClient,
     request: Request,
     upstream_path: str,
+    *,
+    registry_cache: CodexModelRegistryCache | None = None,
 ) -> Response | None:
     """Handle Codex ChatGPT-auth model metadata or return None for normal routing."""
     headers = dict(request.headers.items())
@@ -344,26 +451,33 @@ async def handle_chatgpt_model_metadata(
     headers = routing.headers
 
     requested_client_version = request.query_params.get("client_version")
-    if upstream_path == "/backend-api/models":
-        upstream_response = await fetch_chatgpt_codex_models_response(
-            http_client,
-            headers,
-            requested_client_version,
-        )
-        if upstream_response is not None:
-            return upstream_response
-        return synthetic_models_list_response()
-    if upstream_path.startswith("/backend-api/models/"):
-        model_id = upstream_path[len("/backend-api/models/") :]
-        upstream_response = await fetch_chatgpt_codex_model_get_response(
-            http_client,
-            headers,
-            model_id,
-            requested_client_version,
-        )
-        if upstream_response is not None:
-            return upstream_response
-        return synthetic_model_get_response(model_id)
+    is_list = upstream_path == "/backend-api/models"
+    if is_list or upstream_path.startswith("/backend-api/models/"):
+        if registry_cache is None:
+            entries = await fetch_chatgpt_codex_model_entries(
+                http_client, headers, requested_client_version
+            )
+            source = "fresh" if entries is not None else "fallback"
+        else:
+            entries, source = await registry_cache.get(
+                http_client, headers, requested_client_version
+            )
+        if is_list:
+            response = (
+                models_list_response_from_entries(entries)
+                if entries is not None
+                else synthetic_models_list_response()
+            )
+        else:
+            model_id = upstream_path[len("/backend-api/models/") :]
+            if entries is None:
+                response = synthetic_model_get_response(model_id)
+            elif any(entry.get("slug") == model_id for entry in entries):
+                response = _json_response(_model_payload(model_id))
+            else:
+                response = _model_not_found_response(model_id)
+        response.headers["x-headroom-model-registry"] = source
+        return response
 
     url = chatgpt_backend_url(upstream_path, request.url.query)
 

@@ -145,6 +145,8 @@ class RequestOutcome:
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
+    output_tokens_source: str | None = None
+
     @property
     def cache_hit(self) -> bool:
         """True iff EITHER upstream reported a cache read OR the response
@@ -203,6 +205,7 @@ class RequestOutcome:
         overhead_ms: float,
         tags: dict[str, str] | None,
         client: str | None,
+        output_tokens_source: str | None = None,
         log_full_messages: bool = False,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
@@ -285,6 +288,7 @@ class RequestOutcome:
             original_tokens=original_tokens,
             optimized_tokens=optimized_tokens,
             output_tokens=output_tokens,
+            output_tokens_source=output_tokens_source,
             tokens_saved=tokens_saved,
             attempted_input_tokens=optimized_tokens + tokens_saved,
             cache_read_tokens=cache_read_tokens,
@@ -357,7 +361,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # tags each request's (arm, stratum) onto ``transforms_applied``; feed the
     # observed output tokens to the recorder so it can produce an honest
     # reduction estimate. Best-effort: never let bookkeeping break a response.
-    if any(str(t).startswith("output_shaper:") for t in outcome.transforms_applied):
+    has_estimated_output = outcome.output_tokens_source in {"estimated", "unknown"}
+    if not has_estimated_output and any(
+        str(t).startswith("output_shaper:") for t in outcome.transforms_applied
+    ):
         try:
             from headroom.proxy.output_savings import get_recorder
 
@@ -404,7 +411,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             cache_write_5m_tokens=outcome.cache_write_5m_tokens,
             cache_write_1h_tokens=outcome.cache_write_1h_tokens,
             uncached_tokens=outcome.uncached_input_tokens,
-            output_tokens=outcome.output_tokens,
+            output_tokens=0 if has_estimated_output else outcome.output_tokens,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
@@ -427,7 +434,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                 model=outcome.model,
                 input_tokens_original=outcome.original_tokens,
                 input_tokens_optimized=outcome.optimized_tokens,
-                output_tokens=outcome.output_tokens,
+                output_tokens=(
+                    None if outcome.output_tokens_source == "unknown" else outcome.output_tokens
+                ),
+                output_tokens_source=outcome.output_tokens_source,
                 tokens_saved=outcome.tokens_saved,
                 savings_percent=outcome.savings_pct,
                 optimization_latency_ms=outcome.overhead_ms,
@@ -447,6 +457,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #    line unchanged, and gives ``headroom perf --client X``
     #    parsers a clean key to filter on.
     client_part = f" client={outcome.client}" if outcome.client else ""
+    output_source_part = (
+        f"tok_out_source={outcome.output_tokens_source} " if outcome.output_tokens_source else ""
+    )
     logger.info(
         f"[{outcome.request_id}] PERF "
         f"model={outcome.model} msgs={outcome.num_messages} "
@@ -457,6 +470,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         f"opt_ms={outcome.overhead_ms:.0f} "
         f"total_ms={outcome.total_latency_ms:.0f} "
         f"tok_out={outcome.output_tokens} "
+        f"{output_source_part}"
         f"ttfb_ms={outcome.ttfb_ms:.0f} "
         f"transforms={_summarize_transforms(list(outcome.transforms_applied))}"
         f"{client_part}"

@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 
 from headroom import paths as _paths
+from headroom.pricing.litellm_model_resolution import has_token_price
 from headroom.pricing.litellm_pricing import resolve_litellm_model
 
 log = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ def _litellm_cost(
     if not _LITELLM_AVAILABLE:
         return None
     resolved = resolve_litellm_model(model)
+    if not has_token_price(_litellm.model_cost.get(resolved)):
+        return None
     try:
         input_cost, _ = _litellm.cost_per_token(
             model=resolved,

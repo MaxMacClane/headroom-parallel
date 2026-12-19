@@ -135,6 +135,7 @@ def test_stats_recent_requests_includes_token_incomplete_requests() -> None:
                 "input_tokens_original": 200,
                 "input_tokens_optimized": 120,
                 "output_tokens": 40,
+                "output_tokens_source": "estimated",
                 "tokens_saved": 80,
                 "savings_percent": 40.0,
                 "transforms_applied": ["smart_crusher"],
@@ -160,6 +161,7 @@ def test_stats_recent_requests_includes_token_incomplete_requests() -> None:
     assert payload["recent_requests"][1]["tokens_saved"] == 0
     assert payload["recent_requests"][2]["token_accounting_status"] == "complete"
     assert payload["recent_requests"][2]["has_exact_tokens"] is True
+    assert payload["recent_requests"][2]["output_tokens_source"] == "estimated"
     assert payload["summary"]["uncompressed_requests"]["unknown_token_accounting"] == 2
     assert payload["request_logs"][-1]["model"] == "claude-sonnet"
 

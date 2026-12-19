@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 
@@ -78,6 +78,28 @@ def pricing_lookup_candidates(model: str) -> tuple[str, ...]:
     if alias:
         candidates.append(alias)
     return tuple(dict.fromkeys(candidates))
+
+
+def has_token_price(info: Mapping[str, object] | None) -> bool:
+    """Capability-only entries have no token price. Zero is a valid tariff."""
+    return info is not None and (
+        info.get("input_cost_per_token") is not None
+        or info.get("output_cost_per_token") is not None
+    )
+
+
+def registered_model_key(model: str, prices: Mapping[str, Mapping[str, object]]) -> str:
+    """Look up local tariff keys without invoking LiteLLM provider inference."""
+    if has_token_price(prices.get(model)):
+        return model
+    provider, sep, bare = model.partition("/")
+    if sep:
+        # Only unwrap an explicit provider when the tariff belongs to it.
+        info = prices.get(bare)
+        if info and info.get("litellm_provider") == provider and has_token_price(info):
+            return bare
+        return model
+    return resolve_litellm_model_name(model, lambda key: has_token_price(prices.get(key)))
 
 
 def resolve_litellm_model_name(

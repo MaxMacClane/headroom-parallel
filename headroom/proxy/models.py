@@ -85,6 +85,7 @@ class RequestLog:
     # See ``headroom.proxy.helpers.compute_turn_id`` for the derivation. None
     # when no user-text message is present in the request.
     turn_id: str | None = None
+    output_tokens_source: str | None = None
 
     # NOTE (Unit 2 follow-up): stage timings and session_id were briefly
     # added here but are now emitted exclusively through

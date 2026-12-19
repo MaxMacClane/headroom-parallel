@@ -293,6 +293,11 @@ def _make_fake_websockets_module(
     return module
 
 
+class HandshakeRejected(Exception):
+    def __init__(self, status):
+        self.response = SimpleNamespace(status_code=status)
+
+
 def _first_frame() -> str:
     return json.dumps(
         {
@@ -499,7 +504,8 @@ async def test_ws_first_frame_compression_uses_bounded_executor(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ws_first_frame_timeout_uses_timeout_reason(caplog, monkeypatch):
+@pytest.mark.parametrize("input_length", [8, 17_170_954])
+async def test_ws_first_frame_timeout_uses_timeout_reason(caplog, monkeypatch, input_length):
     """Codex WS compression timeout must stay bounded and visible."""
     upstream_events = [
         json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
@@ -508,7 +514,11 @@ async def test_ws_first_frame_timeout_uses_timeout_reason(caplog, monkeypatch):
     upstream = _FakeUpstream(upstream_events)
     fake_ws_mod = _make_fake_websockets_module(upstream)
 
-    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    frame = json.dumps({
+        "type": "response.create",
+        "response": {"model": "gpt-5.4", "input": "x" * input_length},
+    })
+    client_ws = _FakeWebSocket(frames=[frame])
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
@@ -532,6 +542,8 @@ async def test_ws_first_frame_timeout_uses_timeout_reason(caplog, monkeypatch):
 
     assert handler.compression_executor_timeouts == [0.01]
     assert "reason=compression_timeout" in caplog.text
+    assert upstream.sent == [frame]
+    assert client_ws.close_code != 1009
 
 
 @pytest.mark.asyncio
@@ -958,7 +970,7 @@ async def test_ws_connect_failure_falls_back_to_http():
     failure behaviour.
     """
     fake_ws_mod = _make_fake_websockets_module(
-        None, connect_error=RuntimeError("HTTP 500 from upstream")
+        None, connect_error=HandshakeRejected(500)
     )
 
     first = _first_frame()
@@ -1020,7 +1032,7 @@ async def test_ws_codex_responses_lite_header_is_not_forwarded_to_fallback():
     """HTTP fallback must inherit the sanitized upstream header copy."""
     fake_ws_mod = _make_fake_websockets_module(
         None,
-        connect_error=RuntimeError("HTTP 500 from upstream"),
+        connect_error=HandshakeRejected(500),
     )
 
     client_ws = _FakeWebSocket(

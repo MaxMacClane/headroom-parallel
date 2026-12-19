@@ -880,6 +880,9 @@ class HeadroomProxy(
         self.security = None
 
         # HTTP client
+        from headroom.providers.codex.model_metadata import CodexModelRegistryCache
+
+        self.codex_model_registry_cache = CodexModelRegistryCache()
         self.http_client: httpx.AsyncClient | None = None
         # HTTP/1.1-only client for ChatGPT passthrough (Cloudflare challenges
         # our HTTP/2 fingerprint on its sensitive account endpoints).
@@ -943,6 +946,9 @@ class HeadroomProxy(
         else:
             _compression_max = max(1, _compression_max_cfg)
         self.compression_max_workers: int = _compression_max
+        self._compression_pending_limit = 2 * _compression_max
+        self._compression_pending = 0
+        self._compression_queue_rejections = 0
         self._compression_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=_compression_max,
             thread_name_prefix="headroom-compress",
@@ -1194,91 +1200,79 @@ class HeadroomProxy(
         *,
         timeout: float,
     ):
-        """Run a synchronous compression callable on the bounded executor
-        with cancel-aware metrics.
+        """Run synchronous compression within a bounded executor.
 
-        Replaces ``asyncio.wait_for(asyncio.to_thread(fn), timeout=...)``.
-
-        Why a dedicated executor: the proxy's compression path is CPU-bound
-        Rust work that releases the GIL via ``py.allow_threads``. Sharing
-        the loop's default executor (used by ``asyncio.to_thread``) means
-        a burst of slow compressions can starve unrelated ``to_thread``
-        callers (file IO, etc.). The compression executor is sized
-        independently via ``config.compression_max_workers``.
-
-        Why "cancel-aware metrics": when ``asyncio.wait_for`` times out, it
-        cancels the *asyncio future*. The underlying
-        ``concurrent.futures.Future`` from ``run_in_executor`` cannot
-        actually cancel a thread that has started — Python has no way to
-        preempt running CPython bytecode or in-flight Rust calls. The
-        worker keeps running to completion, ignored. We detect this by
-        marking the call timed out on the asyncio side and incrementing
-        ``_compression_leaked_threads`` from the worker's ``finally``
-        block after it eventually finishes. Jobs that time out before a
-        worker starts are removed from the queued gauge instead. Operators
-        can see leaked-thread rate and queue pressure climbing in
-        ``/stats`` before the pool fills up.
-
-        Args:
-            fn: A no-arg sync callable that runs the compression. Must not
-                raise asyncio Cancellation; if it does, the wrapper still
-                decrements the in-flight gauge but the leaked-thread
-                counter may double-count.
-            timeout: Wall-clock timeout for the asyncio side. The
-                executor worker keeps running past this (Python limitation
-                — see above), but at least the awaiter unblocks.
-
-        Returns:
-            Whatever ``fn()`` returns.
-
-        Raises:
-            ``asyncio.TimeoutError`` if the callable doesn't return within
-            ``timeout``. Any exception raised by ``fn`` propagates
-            unchanged.
+        Admit at most one running and one queued job per worker. A queued
+        job abandoned by its caller is skipped when dequeued. A running job
+        retains its capacity until it actually finishes, because the native
+        inference call cannot be interrupted by an asyncio timeout.
         """
         loop = asyncio.get_running_loop()
         queued_at = time.monotonic()
         state = {"queued": True, "timed_out": False}
         with self._compression_metrics_lock:
+            if self._compression_pending >= self._compression_pending_limit:
+                self._compression_queue_rejections += 1
+                raise asyncio.TimeoutError("Compression queue full")
+            self._compression_pending += 1
             self._compression_queued += 1
-            if self._compression_queued > self._compression_queued_max:
-                self._compression_queued_max = self._compression_queued
+            self._compression_queued_max = max(
+                self._compression_queued_max, self._compression_queued
+            )
 
-        def _wrapped():  # noqa: ANN202
+        def _wrapped():
             started_at = time.monotonic()
-            queue_wait = started_at - queued_at
             with self._compression_metrics_lock:
-                if state["queued"]:
-                    self._compression_queued -= 1
-                    state["queued"] = False
+                if not state["queued"]:
+                    # The caller abandoned this job before the executor dequeued it.
+                    self._compression_pending -= 1
+                    return None
+                self._compression_queued -= 1
+                state["queued"] = False
+                queue_wait = started_at - queued_at
                 self._compression_queue_wait_seconds_total += queue_wait
-                if queue_wait > self._compression_queue_wait_seconds_max:
-                    self._compression_queue_wait_seconds_max = queue_wait
+                self._compression_queue_wait_seconds_max = max(
+                    self._compression_queue_wait_seconds_max, queue_wait
+                )
                 self._compression_in_flight += 1
-                if self._compression_in_flight > self._compression_in_flight_max:
-                    self._compression_in_flight_max = self._compression_in_flight
+                self._compression_in_flight_max = max(
+                    self._compression_in_flight_max, self._compression_in_flight
+                )
             try:
                 return fn()
             finally:
                 elapsed = time.monotonic() - started_at
                 with self._compression_metrics_lock:
+                    self._compression_pending -= 1
                     self._compression_in_flight -= 1
                     self._compression_run_seconds_total += elapsed
-                    if elapsed > self._compression_run_seconds_max:
-                        self._compression_run_seconds_max = elapsed
+                    self._compression_run_seconds_max = max(
+                        self._compression_run_seconds_max, elapsed
+                    )
                     if state["timed_out"]:
                         self._compression_leaked_threads += 1
 
-        future = loop.run_in_executor(self._compression_executor, _wrapped)
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+            future = loop.run_in_executor(self._compression_executor, _wrapped)
+        except RuntimeError:
             with self._compression_metrics_lock:
-                state["timed_out"] = True
+                self._compression_pending -= 1
+                self._compression_queued -= 1
+            raise
+        # Keep queued jobs counted against admission until their wrapper is
+        # dequeued. Cancelling the asyncio waiter must not free a native slot.
+        future.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        try:
+            return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            timed_out = isinstance(exc, asyncio.TimeoutError)
+            with self._compression_metrics_lock:
+                state["timed_out"] = timed_out
                 if state["queued"]:
                     self._compression_queued -= 1
                     state["queued"] = False
-                    self._compression_queue_timeouts += 1
+                    if timed_out:
+                        self._compression_queue_timeouts += 1
             raise
 
     async def _run_compression_background(self, fn):  # noqa: ANN001, ANN201
@@ -1407,12 +1401,31 @@ class HeadroomProxy(
         # HEADROOM_TLS_STRICT=0, else httpx's default strict verification.
         _verify = build_httpx_verify()
         _http2, _client_kwargs = _provider_httpx_client_options(self.config, _verify)
-        self.http_client = httpx.AsyncClient(http2=_http2, **_client_kwargs)
-        # Reuse the primary client when HTTP/2 is already off; otherwise keep a
-        # dedicated HTTP/1.1 client for ChatGPT passthrough.
-        self.http_client_h1 = (
-            self.http_client if not _http2 else httpx.AsyncClient(http2=False, **_client_kwargs)
-        )
+        interface = os.environ.get("HEADROOM_VPN_INTERFACE", "").strip()
+        self._vpn_connector = None
+        if interface:
+            from headroom.proxy.vpn_transport import VPNBindingError, VPNSocketConnector
+
+            if self.config.http_proxy:
+                raise VPNBindingError("An explicit HTTP proxy conflicts with VPN binding")
+            self._vpn_connector = VPNSocketConnector(interface)
+
+        def provider_client(http2: bool) -> httpx.AsyncClient:
+            if self._vpn_connector is None:
+                return httpx.AsyncClient(http2=http2, **_client_kwargs)
+            from headroom.proxy.vpn_transport import VPNHTTPTransport
+
+            return httpx.AsyncClient(
+                timeout=_client_kwargs["timeout"],
+                trust_env=False,
+                transport=VPNHTTPTransport(
+                    self._vpn_connector, verify=_verify, http2=http2, limits=_client_kwargs["limits"]
+                ),
+            )
+
+        self.http_client = provider_client(_http2)
+        self.http_client_h1 = provider_client(False) if _http2 else self.http_client
+
         logger.info("Headroom Proxy started (version %s)", __version__)
         logger.info(f"Optimization: {'ENABLED' if self.config.optimize else 'DISABLED'}")
         self.config.mode = normalize_proxy_mode(self.config.mode)
@@ -1639,6 +1652,7 @@ class HeadroomProxy(
     async def shutdown(self):
         """Cleanup async resources."""
         self._get_shutdown_event().set()
+        await self.codex_model_registry_cache.aclose()
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
             await self.http_client_h1.aclose()
         self.http_client_h1 = None
@@ -1801,6 +1815,9 @@ class HeadroomProxy(
         """
         from headroom.proxy.body_forwarding import prepare_outbound_body_bytes
         from headroom.proxy.helpers import log_outbound_request
+        from headroom.proxy.transport_retry import can_retry_responses_post, transport_phase
+
+        responses_post = method == "POST" and forwarder_name.startswith("openai_responses")
 
         last_error = None
         reasons = list(mutation_reasons or [])
@@ -1873,7 +1890,7 @@ class HeadroomProxy(
                         return response
 
                     # Retry other server errors (5xx)
-                    if response.status_code >= 500:
+                    if response.status_code >= 500 and not responses_post:
                         raise httpx.HTTPStatusError(
                             f"Server error: {response.status_code}",
                             request=response.request,
@@ -1890,7 +1907,12 @@ class HeadroomProxy(
             except (httpx.TransportError, httpx.HTTPStatusError) as e:
                 last_error = e
 
-                if not self.config.retry_enabled or attempt >= self.config.retry_max_attempts - 1:
+                if (
+                    not self.config.retry_enabled
+                    or attempt >= self.config.retry_max_attempts - 1
+                    or (responses_post and isinstance(e, httpx.TransportError)
+                        and not can_retry_responses_post(e))
+                ):
                     # On exhaustion, preserve the upstream 5xx status (e.g. 503
                     # Service Unavailable, 500, 502, 504) so the client can apply
                     # its own retry/backoff. Collapsing every exhausted 5xx into a
@@ -1911,7 +1933,8 @@ class HeadroomProxy(
                 )
 
                 logger.warning(
-                    f"Request failed (attempt {attempt + 1}), retrying in {delay_with_jitter:.0f}ms: {e}"
+                    "Request failed phase=%s error=%s attempt=%d retry_ms=%.0f",
+                    transport_phase(e, "headers"), type(e).__name__, attempt + 1, delay_with_jitter,
                 )
                 if await self._wait_for_retry_delay_or_shutdown(delay_with_jitter / 1000):
                     logger.info(
@@ -2278,6 +2301,24 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             **details,
         }
 
+    def _kompress_health() -> dict[str, Any]:
+        enabled = not config.disable_kompress
+        if not enabled:
+            return _component_health(enabled=False, ready=True, state="disabled", backend=None)
+        if os.environ.get("HEADROOM_KOMPRESS_ENDPOINT", "").strip():
+            slot = proxy.warmup.kompress
+            return _component_health(
+                enabled=True, ready=slot.status == "loaded", state=slot.status,
+                backend=slot.info.get("backend"),
+            )
+        from headroom.transforms.kompress_compressor import get_local_kompress_status
+
+        status = get_local_kompress_status()
+        health = _component_health(enabled=True, ready=status["state"] == "loaded", **status)
+        if status["state"] in {"deferred", "loading"}:
+            health["status"] = status["state"]
+        return health
+
     def _health_checks() -> dict[str, dict[str, Any]]:
         memory_status = (
             proxy.memory_handler.health_status()
@@ -2324,11 +2365,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 url=_upstream_check_cache["url"],
                 error=_upstream_check_cache["error"],
             ),
-            "kompress": _component_health(
-                enabled=not config.disable_kompress,
-                ready=proxy.warmup.kompress.status == "loaded",
-                backend=proxy.warmup.kompress.info.get("backend", None),
-            ),
+            "kompress": _kompress_health(),
         }
 
     def _runtime_payload() -> dict[str, Any]:
@@ -2340,6 +2377,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         # Snapshot compression executor metrics under their lock (gauges
         # mutated by worker threads; not safe to read without).
         with proxy._compression_metrics_lock:
+            _comp_pending = proxy._compression_pending
+            _comp_rejections = proxy._compression_queue_rejections
             _comp_queued = proxy._compression_queued
             _comp_queued_max = proxy._compression_queued_max
             _comp_queue_timeouts = proxy._compression_queue_timeouts
@@ -2350,7 +2389,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             _comp_run_total = proxy._compression_run_seconds_total
             _comp_run_max = proxy._compression_run_seconds_max
             _comp_leaked = proxy._compression_leaked_threads
+        from headroom.transforms.kompress_compressor import get_kompress_execution_stats
+
         return {
+            "kompress_execution": get_kompress_execution_stats(),
             "anthropic_pre_upstream": {
                 "enabled": proxy.anthropic_pre_upstream_sem is not None,
                 "resolved_concurrency": proxy.anthropic_pre_upstream_concurrency,
@@ -2367,6 +2409,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             "compression_executor": {
                 "max_workers": proxy.compression_max_workers,
                 "queued": _comp_queued,
+                "admitted_pending": _comp_pending,
+                "admission_limit": proxy._compression_pending_limit,
+                "queue_rejections_total": _comp_rejections,
                 "queued_max": _comp_queued_max,
                 "queue_timeouts_total": _comp_queue_timeouts,
                 "queue_wait_seconds_total": _comp_queue_wait_total,
@@ -2624,6 +2669,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def _record_headroom_stack(request, call_next):
         started = time.perf_counter()
         inbound_id = f"inbound-{time.time_ns()}"
+        request.state.headroom_inbound_id = inbound_id
         # Project attribution: an explicit X-Headroom-Project header wins
         # (claude/codex wraps); otherwise a /p/<name> base-URL prefix (aider,
         # Copilot BYOK, Cursor — clients that cannot send custom headers).
@@ -2897,6 +2943,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         warmup_registry = getattr(proxy, "warmup", None)
         payload = warmup_registry.to_dict() if warmup_registry is not None else {}
         payload["runtime"] = _runtime_payload()
+        payload["kompress_runtime"] = _kompress_health()
         return JSONResponse(status_code=200, content=payload)
 
     @app.post("/admin/runtime-env", dependencies=[Depends(_require_loopback)])
@@ -3008,6 +3055,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                         log, "input_tokens_optimized"
                     ),
                     "output_tokens": _recent_request_optional_number(log, "output_tokens"),
+                    "output_tokens_source": log.get("output_tokens_source"),
                     "tokens_saved": _recent_request_optional_number(log, "tokens_saved"),
                     "savings_percent": _recent_request_optional_number(log, "savings_percent"),
                     "optimization_latency_ms": _recent_request_optional_number(

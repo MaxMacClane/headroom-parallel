@@ -523,7 +523,7 @@ _rtk_stats_cache = _context_tool_stats_cache
 _rtk_session_baseline = _context_tool_session_baseline
 
 # Maximum request body size (100MB - increased to support image-heavy requests)
-MAX_REQUEST_BODY_SIZE = 100 * 1024 * 1024
+MAX_REQUEST_BODY_SIZE = 500 * 1024 * 1024
 
 # Maximum SSE buffer size (10MB - prevents memory exhaustion from malformed streams)
 MAX_SSE_BUFFER_SIZE = 10 * 1024 * 1024
@@ -899,13 +899,16 @@ def _setup_file_logging() -> None:
     - Rotates at 10 MB
     - Keeps 5 backups (~50 MB max)
     """
-    from logging.handlers import RotatingFileHandler
+    from headroom.proxy.private_log import PrivateRotatingFileHandler
 
+    headroom_logger = logging.getLogger("headroom")
+    if any(isinstance(h, PrivateRotatingFileHandler) for h in headroom_logger.handlers):
+        return
     try:
         log_dir = _headroom_log_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "proxy.log"
-        handler = RotatingFileHandler(
+        handler = PrivateRotatingFileHandler(
             log_path,
             maxBytes=10 * 1024 * 1024,  # 10 MB
             backupCount=5,
@@ -918,14 +921,11 @@ def _setup_file_logging() -> None:
         # Attach to the headroom root logger so all sub-loggers are captured.
         # Disable propagation to root to avoid duplicate writes when
         # wrap.py redirects stderr to the same log file.
-        headroom_logger = logging.getLogger("headroom")
         headroom_logger.setLevel(logging.INFO)
-        if not any(isinstance(h, RotatingFileHandler) for h in headroom_logger.handlers):
-            headroom_logger.addHandler(handler)
+        headroom_logger.addHandler(handler)
         headroom_logger.propagate = False
-    except OSError:
-        # Non-fatal: can't write logs (read-only fs, permissions, etc.)
-        pass
+    except OSError as error:
+        headroom_logger.warning("File logging unavailable (error=%s)", type(error).__name__)
 
 
 def _selected_context_tool() -> str:

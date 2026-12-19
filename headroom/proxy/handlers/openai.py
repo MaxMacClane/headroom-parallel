@@ -17,6 +17,7 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -30,16 +31,28 @@ from headroom.proxy.helpers import (
 )
 from headroom.proxy.loopback_guard import is_loopback_host
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
+from headroom.proxy.transport_retry import (
+    can_fallback_from_ws,
+    can_retry_responses_post,
+    can_retry_ws_handshake,
+    transport_phase,
+    ws_status,
+)
 from headroom.proxy.ws_session_registry import (
     TerminationCause,
     WebSocketSessionRegistry,
     WSSessionHandle,
+)
+from headroom.transforms.compression_budget import (
+    compression_deadline,
+    compression_time_remaining,
 )
 
 if TYPE_CHECKING:
     from fastapi import Request, WebSocket
     from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+import anyio
 import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
@@ -90,6 +103,14 @@ _CODEX_WS_COMPRESSION_TIMEOUT_SECONDS = 5.0
 
 
 def _codex_ws_compression_timeout_seconds() -> float:
+    raw = os.environ.get("HEADROOM_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS", "")
+    if raw:
+        try:
+            cap = float(raw)
+        except ValueError:
+            cap = _CODEX_WS_COMPRESSION_TIMEOUT_SECONDS
+        if 0 < cap < float("inf"):
+            return min(COMPRESSION_TIMEOUT_SECONDS, cap)
     return min(COMPRESSION_TIMEOUT_SECONDS, _CODEX_WS_COMPRESSION_TIMEOUT_SECONDS)
 
 
@@ -1795,9 +1816,12 @@ class OpenAIHandlerMixin:
             unit_idx: int,
             cache_key: str,
             routed: RoutedCompressionUnit,
-        ) -> tuple[int, str, tuple[object, Any, float]]:
+        ) -> tuple[int, str, tuple[object, Any, float]] | None:
+            if compression_time_remaining() == 0:
+                return None
             slot, result, elapsed_ms = _compress_routed_unit(routed)
-            self._store_openai_responses_cached_unit(cache_key, result)
+            if compression_time_remaining() != 0:
+                self._store_openai_responses_cached_unit(cache_key, result)
             return unit_idx, cache_key, (slot, result, elapsed_ms)
 
         def _record_routed_result(
@@ -1819,17 +1843,30 @@ class OpenAIHandlerMixin:
             executor = _openai_responses_unit_executor()
             for start in range(0, len(cache_misses), parallelism):
                 batch = cache_misses[start : start + parallelism]
-                futures = [executor.submit(_compress_and_store, *item) for item in batch]
+                if compression_time_remaining() == 0:
+                    break
+                futures = [
+                    executor.submit(copy_context().run, _compress_and_store, *item)
+                    for item in batch
+                ]
                 for future in as_completed(futures):
-                    unit_idx, cache_key, routed_result = future.result()
-                    _record_routed_result(unit_idx, cache_key, routed_result)
+                    completed = future.result()
+                    if completed is not None:
+                        _record_routed_result(*completed)
         else:
             for unit_idx, cache_key, routed in cache_misses:
-                _record_routed_result(
-                    unit_idx,
-                    cache_key,
-                    _compress_and_store(unit_idx, cache_key, routed)[2],
-                )
+                completed = _compress_and_store(unit_idx, cache_key, routed)
+                if completed is None:
+                    break
+                _record_routed_result(*completed)
+        skipped = sum(result is None for result in routed_results)
+        if skipped:
+            units_by_category["request_budget"] = skipped
+            logger.info(
+                "[%s] Responses compression budget reached (units_skipped=%d)",
+                request_id,
+                skipped,
+            )
 
         ordered_routed_results = [result for result in routed_results if result is not None]
 
@@ -2275,6 +2312,7 @@ class OpenAIHandlerMixin:
         model: str,
         request_id: str,
         timeout: float = COMPRESSION_TIMEOUT_SECONDS,
+        use_request_budget: bool = False,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         timing: dict[str, float] = {}
 
@@ -2286,12 +2324,18 @@ class OpenAIHandlerMixin:
             # first frame, WS subsequent frames). Runs inside the executor
             # closure so the extra payload serialization stays off the event
             # loop.
+            # Shaping mutates instructions and reasoning.effort. Keep those
+            # writes isolated if the caller times out and forwards its input.
+            working = payload.copy()
+            reasoning = payload.get("reasoning")
+            if isinstance(reasoning, dict):
+                working["reasoning"] = reasoning.copy()
             shape_labels, shape_mutated = _shape_openai_responses_payload(
-                payload, model=model, request_id=request_id
+                working, model=model, request_id=request_id
             )
             try:
                 result = self._compress_openai_responses_payload(
-                    payload,
+                    working,
                     model=model,
                     request_id=request_id,
                     timing=timing,
@@ -2300,7 +2344,7 @@ class OpenAIHandlerMixin:
                 if "unexpected keyword argument 'timing'" not in str(exc):
                     raise
                 result = self._compress_openai_responses_payload(
-                    payload,
+                    working,
                     model=model,
                     request_id=request_id,
                 )
@@ -2319,10 +2363,18 @@ class OpenAIHandlerMixin:
                 )
             return result
 
-        result = await self._run_compression_in_executor(
-            _compress,
-            timeout=timeout,
-        )
+        # Include executor queueing in the budget. Reserve time to integrate
+        # completed units and serialize the response before the caller times out.
+        deadline = time.perf_counter() + timeout * 0.65 if use_request_budget else None
+
+        def _compress_with_budget():
+            token = compression_deadline.set(deadline)
+            try:
+                return _compress()
+            finally:
+                compression_deadline.reset(token)
+
+        result = await self._run_compression_in_executor(_compress_with_budget, timeout=timeout)
         if len(result) == 8:
             return (*result, timing)
         return result
@@ -3864,7 +3916,7 @@ class OpenAIHandlerMixin:
         except Exception as e:
             await self.metrics.record_failed(provider=openai_chat_outcome_provider)
             # Log full error details internally for debugging
-            logger.error(f"[{request_id}] OpenAI request failed: {type(e).__name__}: {e}")
+            logger.error("[%s] OpenAI request failed error=%s", request_id, type(e).__name__)
             # Return sanitized error message to client (don't expose internal details)
             return JSONResponse(
                 status_code=502,
@@ -4344,6 +4396,7 @@ class OpenAIHandlerMixin:
                     body,
                     model=model,
                     request_id=request_id,
+                    use_request_budget=client == "codex",
                 )
                 attempted_input_tokens = int(_attempted_tokens)
                 if _transforms:
@@ -4377,10 +4430,10 @@ class OpenAIHandlerMixin:
                         model or "unknown",
                     )
             except Exception as _e:
-                _http_body_bytes = len(json.dumps(body).encode("utf-8", errors="replace"))
+                _http_body_bytes = len(original_body_bytes)
                 logger.warning(
-                    f"[{request_id}] /v1/responses compression failed "
-                    f"(bytes={_http_body_bytes}): {type(_e).__name__}: {_e}"
+                    "[%s] /v1/responses compression failed phase=compress bytes=%d error=%s",
+                    request_id, _http_body_bytes, type(_e).__name__,
                 )
                 # Fail-closed protection (default): refuse to forward
                 # oversized requests after compression failure. Same
@@ -4757,7 +4810,8 @@ class OpenAIHandlerMixin:
                                 continuation_body["tools"] = existing_tools
 
                             cont_response = await self._retry_request(
-                                "POST", url, headers, continuation_body
+                                "POST", url, headers, continuation_body,
+                            forwarder_name="openai_responses_memory_continuation",
                             )
                             resp_json = cont_response.json()
                             response = cont_response
@@ -4906,7 +4960,7 @@ class OpenAIHandlerMixin:
                 )
         except Exception as e:
             await self.metrics.record_failed(provider="openai")
-            logger.error(f"[{request_id}] OpenAI responses request failed: {type(e).__name__}: {e}")
+            logger.error("[%s] OpenAI responses request failed error=%s", request_id, type(e).__name__)
             return JSONResponse(
                 status_code=502,
                 content={
@@ -4946,6 +5000,7 @@ class OpenAIHandlerMixin:
         # Stage-timer — captures per-stage durations for the structured
         # log emitted on session close. Unit 2 instrumentation.
         stage_timer = StageTimer()
+        vpn_watchdog = None
         session_started_at = time.perf_counter()
 
         # Unit 3: initialize registry variables *before* accept so the
@@ -5224,43 +5279,80 @@ class OpenAIHandlerMixin:
             use_ssl: bool | None = True if upstream_url.startswith("wss://") else None
 
             ws_connected = False
-            ws_connect_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
+            ws_connect_attempts = (
+                max(1, getattr(self.config, "retry_max_attempts", 3))
+                if getattr(self.config, "retry_enabled", True)
+                else 1
+            )
             ws_last_err: Exception | None = None
             _upstream_connect_started = time.perf_counter()
             _upstream_connect_recorded = False
             _upstream_first_event_started: float | None = None
             upstream: Any = None
 
+            vpn_connector = getattr(self, "_vpn_connector", None)
+            logger.info("[%s] WS upstream phase=connect outcome=started", request_id)
+            ws_connect_deadline = _upstream_connect_started + max(
+                30, self.config.connect_timeout_seconds * 3
+            )
             for ws_attempt in range(ws_connect_attempts):
+                vpn_sock = None
+                pinned_vpn = None
                 try:
-                    upstream = await websockets.connect(
-                        upstream_url,
-                        additional_headers=upstream_headers,
-                        subprotocols=(
-                            [websockets.Subprotocol(p) for p in client_subprotocols]
-                            if client_subprotocols and hasattr(websockets, "Subprotocol")
-                            else client_subprotocols or None
-                        ),
-                        ssl=use_ssl,
-                        open_timeout=max(30, self.config.connect_timeout_seconds * 3),
-                        close_timeout=10,
-                        ping_interval=20,
-                        # Image-generation turns go silent for 20-60s while the
-                        # model renders (a single ``image_generation_call`` event,
-                        # then a long quiet gap with no data frames). A 20s pong
-                        # deadline false-kills the still-healthy upstream
-                        # mid-render with ``upstream_error`` before the image
-                        # lands. Keep ``ping_interval`` for NAT keepalive but do
-                        # not tear the session down on a missing pong.
-                        ping_timeout=None,
-                        # The finished image arrives inline as a single base64
-                        # frame that exceeds the websockets default 1 MiB cap,
-                        # raising ``PayloadTooBig`` exactly as the image lands.
-                        # The relay must accept frames as large as the endpoints
-                        # do, so do not cap the upstream payload size.
-                        max_size=None,
-                    )
+                    remaining = ws_connect_deadline - time.perf_counter()
+                    if remaining <= 0:
+                        raise TimeoutError("WebSocket handshake deadline reached")
+                    with anyio.fail_after(remaining):
+                        if vpn_connector is not None:
+                            endpoint = urlparse(upstream_url)
+                            if endpoint.hostname is None:
+                                raise ValueError("Invalid upstream WebSocket host")
+                            port = endpoint.port or (443 if use_ssl else 80)
+                            pinned_vpn = vpn_connector.pin()
+                            vpn_sock = await pinned_vpn.connect(
+                                endpoint.hostname, port, self.config.connect_timeout_seconds
+                            )
+                        upstream = await websockets.connect(
+                            upstream_url,
+                            additional_headers=upstream_headers,
+                            subprotocols=(
+                                [websockets.Subprotocol(p) for p in client_subprotocols]
+                                if client_subprotocols and hasattr(websockets, "Subprotocol")
+                                else client_subprotocols or None
+                            ),
+                            ssl=use_ssl,
+                            open_timeout=remaining,
+                            close_timeout=10,
+                            ping_interval=20,
+                            # Image-generation turns go silent for 20-60s while the
+                            # model renders (a single ``image_generation_call`` event,
+                            # then a long quiet gap with no data frames). A 20s pong
+                            # deadline false-kills the still-healthy upstream
+                            # mid-render with ``upstream_error`` before the image
+                            # lands. Keep ``ping_interval`` for NAT keepalive but do
+                            # not tear the session down on a missing pong.
+                            ping_timeout=None,
+                            # The finished image arrives inline as a single base64
+                            # frame that exceeds the websockets default 1 MiB cap,
+                            # raising ``PayloadTooBig`` exactly as the image lands.
+                            # The relay must accept frames as large as the endpoints
+                            # do, so do not cap the upstream payload size.
+                            max_size=None,
+                            **({"sock": vpn_sock} if vpn_sock is not None else {}),
+                        )
+                    vpn_sock = None  # websockets now owns the socket.
+                    if pinned_vpn is not None and pinned_vpn.session is not None:
+                        from headroom.proxy.vpn_transport import close_websocket_when_vpn_changes
+
+                        vpn_watchdog = asyncio.create_task(
+                            close_websocket_when_vpn_changes(upstream, pinned_vpn)
+                        )
                     ws_connected = True
+                    logger.info(
+                        "[%s] WS upstream phase=connect outcome=connected attempt=%d elapsed_ms=%.0f",
+                        request_id, ws_attempt + 1,
+                        (time.perf_counter() - _upstream_connect_started) * 1000,
+                    )
                     if not _upstream_connect_recorded:
                         stage_timer.record(
                             "upstream_connect",
@@ -5271,19 +5363,28 @@ class OpenAIHandlerMixin:
                     break
                 except Exception as ws_err:
                     ws_last_err = ws_err
-                    if ws_attempt >= ws_connect_attempts - 1:
+                    if not can_retry_ws_handshake(ws_err) or ws_attempt >= ws_connect_attempts - 1:
                         break
+                    status = ws_status(ws_err)
                     delay_with_jitter = jitter_delay_ms(
                         self.config.retry_base_delay_ms,
                         self.config.retry_max_delay_ms,
                         ws_attempt,
                     )
+                    remaining = ws_connect_deadline - time.perf_counter()
+                    if remaining <= delay_with_jitter / 1000:
+                        break
                     logger.warning(
                         f"[{request_id}] WS upstream connect failed "
-                        f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
+                        f"(attempt {ws_attempt + 1}/{ws_connect_attempts}, "
+                        f"phase={transport_phase(ws_err, 'handshake')}, "
+                        f"error={type(ws_err).__name__}, status={status}); "
                         f"retrying in {delay_with_jitter:.0f}ms"
                     )
                     await asyncio.sleep(delay_with_jitter / 1000)
+                finally:
+                    if vpn_sock is not None:
+                        vpn_sock.close()
 
             # Accept the client WS, forwarding OpenAI's x-codex-* subscription
             # window from the upstream handshake onto the client-facing 101 so
@@ -5812,6 +5913,7 @@ class OpenAIHandlerMixin:
                                 timeout=_codex_ws_compression_timeout_seconds()
                                 if client == "codex"
                                 else COMPRESSION_TIMEOUT_SECONDS,
+                                use_request_budget=client == "codex",
                             )
                             for _timing_name, _timing_ms in _ws_compression_timing.items():
                                 _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -5905,7 +6007,7 @@ class OpenAIHandlerMixin:
                     logger.warning(
                         f"[{request_id}] WS /v1/responses compression "
                         f"{'timed out' if _timeout_failure else 'failed'} "
-                        f"(bytes={_ws_frame_bytes}): {type(_ce).__name__}: {_ce}"
+                        f"(bytes={_ws_frame_bytes}): {type(_ce).__name__}"
                     )
                     _log_ws_passthrough(
                         "compression_timeout" if _timeout_failure else "compression_exception",
@@ -6020,6 +6122,8 @@ class OpenAIHandlerMixin:
 
             if ws_connected:
                 async with upstream:
+                    if pinned_vpn is not None:
+                        pinned_vpn.check_interface()
                     await upstream.send(_strip_codex_lite_metadata(first_msg_raw))
 
                     # Unit 3: flag the upstream side flips on seeing
@@ -6027,6 +6131,7 @@ class OpenAIHandlerMixin:
                     # classifier can prefer it over the raw
                     # "upstream iterator ended" default.
                     response_completed_seen = False
+                    response_pending = True
                     # Captures the first exception surfaced by the
                     # inner relay ``except`` blocks so the outer
                     # classifier can still tell ``upstream_error``
@@ -6132,6 +6237,7 @@ class OpenAIHandlerMixin:
                                     timeout=_codex_ws_compression_timeout_seconds()
                                     if client == "codex"
                                     else COMPRESSION_TIMEOUT_SECONDS,
+                                    use_request_budget=client == "codex",
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -6139,6 +6245,7 @@ class OpenAIHandlerMixin:
                                 frame_compression_elapsed_ms = (
                                     time.perf_counter() - _compression_started
                                 ) * 1000.0
+                                raw_frame_bytes = len(raw_msg.encode("utf-8", errors="replace"))
                                 if frame_compression_elapsed_ms > 0:
                                     record_frame = getattr(
                                         getattr(self, "metrics", None),
@@ -6148,22 +6255,21 @@ class OpenAIHandlerMixin:
                                     if record_frame is not None:
                                         record_frame(
                                             elapsed_ms=frame_compression_elapsed_ms,
-                                            bytes_before=len(
-                                                raw_msg.encode("utf-8", errors="replace")
-                                            ),
+                                            bytes_before=raw_frame_bytes,
                                             failed=True,
                                         )
                                 logger.warning(
                                     "[%s] WS /v1/responses frame compression "
-                                    "timed out; forwarding original: %s: %s",
+                                    "timed out; forwarding original bytes=%d elapsed_ms=%.0f error=%s",
                                     request_id,
+                                    raw_frame_bytes,
+                                    frame_compression_elapsed_ms,
                                     type(_frame_err).__name__,
-                                    _frame_err,
                                 )
                                 _log_ws_passthrough(
                                     "compression_timeout",
                                     frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
+                                    raw_bytes=raw_frame_bytes,
                                     frame_type="response.create",
                                     model=str(inner_payload.get("model") or "unknown"),
                                 )
@@ -6279,7 +6385,7 @@ class OpenAIHandlerMixin:
                         return rewritten, True, frame_reason or "compressed"
 
                     async def _client_to_upstream() -> None:
-                        nonlocal client_relay_error, ws_response_create_frames
+                        nonlocal client_relay_error, ws_response_create_frames, response_pending
                         nonlocal ws_client_frames_total, ws_cancel_frames
                         nonlocal ws_frames_compressed
                         nonlocal ws_last_client_frame_type, ws_client_disconnect_seen
@@ -6393,6 +6499,10 @@ class OpenAIHandlerMixin:
                                         "transforms_applied": transforms_applied,
                                     },
                                 )
+                                if pinned_vpn is not None:
+                                    pinned_vpn.check_interface()
+                                if ws_last_client_frame_type == "response.create":
+                                    response_pending = True
                                 await upstream.send(_strip_codex_lite_metadata(msg))
                         except asyncio.CancelledError:
                             # Explicit cancel from the outer
@@ -6408,8 +6518,10 @@ class OpenAIHandlerMixin:
                             # deterministically).
                             if "WebSocketDisconnect" not in type(relay_err).__name__:
                                 client_relay_error = relay_err
-                                logger.debug(
-                                    f"[{request_id}] WS client→upstream relay ended: {relay_err}"
+                                logger.warning(
+                                    "[%s] WS relay phase=client_relay error=%s",
+                                    request_id,
+                                    type(relay_err).__name__,
                                 )
                             else:
                                 ws_client_disconnect_seen = True
@@ -6443,7 +6555,7 @@ class OpenAIHandlerMixin:
                         # to the outer scope so the termination-cause
                         # classifier can prefer ``response_completed``
                         # over ``upstream_disconnect``.
-                        nonlocal response_completed_seen
+                        nonlocal response_completed_seen, response_pending
                         nonlocal upstream_relay_error
                         nonlocal ws_input_tokens_total, ws_output_tokens_total
                         nonlocal ws_cache_read_tokens_total, ws_cache_write_tokens_total
@@ -6630,6 +6742,8 @@ class OpenAIHandlerMixin:
                         try:
                             upstream_frame_index = 0
                             async for msg in upstream:
+                                if pinned_vpn is not None:
+                                    pinned_vpn.check_interface()
                                 upstream_frame_index += 1
                                 ws_upstream_frames_total += 1
                                 if session_handle is not None:
@@ -6689,6 +6803,13 @@ class OpenAIHandlerMixin:
                                     continue
 
                                 event_type = event.get("type", "")
+                                if event_type in (
+                                    "response.completed",
+                                    "response.failed",
+                                    "response.incomplete",
+                                    "response.cancelled",
+                                ):
+                                    response_pending = False
                                 ws_last_upstream_frame_type = str(event_type or "unknown")
                                 logger.debug(
                                     "[%s] WS upstream frame session_id=%s frame=%d type=%s",
@@ -6822,6 +6943,9 @@ class OpenAIHandlerMixin:
                                             }
                                             if resp_id:
                                                 cont["response"]["previous_response_id"] = resp_id
+                                            if pinned_vpn is not None:
+                                                pinned_vpn.check_interface()
+                                            response_pending = True
                                             await upstream.send(json.dumps(cont))
                                             logger.info(
                                                 f"[{request_id}] WS Memory: Sent continuation "
@@ -6844,12 +6968,31 @@ class OpenAIHandlerMixin:
                                 # distinguished from a clean
                                 # upstream disconnect.
                                 upstream_relay_error = relay_err
-                                logger.debug(
-                                    f"[{request_id}] WS upstream→client relay ended: {relay_err}"
+                                received_close = getattr(relay_err, "rcvd", None)
+                                close_code = getattr(received_close, "code", None)
+                                error_type = type(relay_err).__name__
+                                logger.warning(
+                                    "[%s] WS relay phase=upstream_relay error=%s upstream_close_code=%s",
+                                    request_id,
+                                    error_type,
+                                    close_code if isinstance(close_code, int) else None,
                                 )
+                                if response_pending:
+                                    error_event = {
+                                        "type": "error",
+                                        "error": {
+                                            "type": "upstream_error",
+                                            "message": f"Upstream WebSocket interrupted ({error_type})",
+                                        },
+                                    }
+                                    with contextlib.suppress(Exception):
+                                        await websocket.send_text(json.dumps(error_event))
                         finally:
+                            close_code = (
+                                1011 if upstream_relay_error and response_pending else 1000
+                            )
                             with contextlib.suppress(Exception):
-                                await websocket.close()
+                                await websocket.close(code=close_code)
 
                     # --- Unit 3: deterministic relay-task cancellation ---
                     # Spawn each half as a named task so we can:
@@ -6915,7 +7058,6 @@ class OpenAIHandlerMixin:
                             else:
                                 with contextlib.suppress(asyncio.InvalidStateError):
                                     exc = t.exception()
-                            task_name = t.get_name() or ""
                             if t is client_task:
                                 if client_relay_error is not None:
                                     termination_cause = "client_error"
@@ -6935,10 +7077,6 @@ class OpenAIHandlerMixin:
                             elif t is upstream_task:
                                 if upstream_relay_error is not None:
                                     termination_cause = "upstream_error"
-                                    logger.debug(
-                                        f"[{request_id}] WS relay {task_name} "
-                                        f"raised: {upstream_relay_error!r}"
-                                    )
                                 elif exc is None:
                                     termination_cause = (
                                         "response_completed"
@@ -6950,7 +7088,9 @@ class OpenAIHandlerMixin:
                                 else:
                                     termination_cause = "upstream_error"
                                     logger.debug(
-                                        f"[{request_id}] WS relay {task_name} raised: {exc!r}"
+                                        "[%s] WS relay phase=upstream_relay error=%s",
+                                        request_id,
+                                        type(exc).__name__,
                                     )
                         if (
                             ws_cancel_frames > 0
@@ -6984,24 +7124,30 @@ class OpenAIHandlerMixin:
                         ws_last_upstream_frame_type,
                     )
             else:
-                # WS upgrade failed (HTTP 500 from OpenAI is common).
-                # Fall back to HTTP POST streaming and relay SSE events
-                # back over the client WebSocket transparently.
                 ws_err = ws_last_err or RuntimeError("unknown websocket connect failure")
-                _ws_detail = str(ws_err)
-                if hasattr(ws_err, "response"):
-                    resp_body = getattr(getattr(ws_err, "response", None), "body", b"")
-                    if resp_body:
-                        from headroom.proxy.helpers import safe_decode_for_logging
-
-                        _ws_detail += f" | {safe_decode_for_logging(resp_body, max_bytes=300)}"
+                status = ws_status(ws_err)
+                phase = transport_phase(ws_err, "handshake")
+                fallback = can_fallback_from_ws(ws_err)
                 logger.warning(
-                    f"[{request_id}] WS upstream failed ({_ws_detail}), "
-                    f"falling back to HTTP POST streaming"
+                    "[%s] WS upstream failed phase=%s error=%s status=%s attempt=%d fallback=%s",
+                    request_id, phase, type(ws_err).__name__, status, ws_attempt + 1, fallback,
                 )
-                await self._ws_http_fallback(
-                    websocket, body, first_msg_raw, upstream_headers, request_id
-                )
+                if fallback:
+                    await self._ws_http_fallback(
+                        websocket, body, first_msg_raw, upstream_headers, request_id
+                    )
+                else:
+                    termination_cause = "upstream_error"
+                    message = f"Upstream rejected WebSocket handshake ({status})" if status else (
+                        f"WebSocket connection failed ({type(ws_err).__name__})"
+                    )
+                    with contextlib.suppress(Exception):
+                        await websocket.send_text(json.dumps({
+                            "type": "error",
+                            "error": {"type": "connection_error", "message": message},
+                        }))
+                    with contextlib.suppress(Exception):
+                        await websocket.close(code=1011)
 
             # ── WS session-end metric + RequestLog ──────────────────
             #
@@ -7166,26 +7312,20 @@ class OpenAIHandlerMixin:
                 if termination_cause == "unknown":
                     termination_cause = "client_disconnect"
             else:
-                # Extract response body from websockets InvalidStatus for better debugging
-                error_detail = str(e)
-                if hasattr(e, "response"):
-                    try:
-                        resp = e.response
-                        body_bytes = getattr(resp, "body", None) or b""
-                        if body_bytes:
-                            from headroom.proxy.helpers import safe_decode_for_logging
-
-                            error_detail += (
-                                f" | body: {safe_decode_for_logging(body_bytes, max_bytes=500)}"
-                            )
-                    except Exception:
-                        pass
-                logger.error(f"[{request_id}] WS proxy error: {error_detail}")
+                response = getattr(e, "response", None)
+                logger.error(
+                    "[%s] WS proxy error phase=relay error=%s status=%s",
+                    request_id, type(e).__name__, getattr(response, "status_code", None),
+                )
                 if termination_cause == "unknown":
                     termination_cause = "client_error"
             with contextlib.suppress(Exception):
-                await websocket.close(code=1011, reason=str(e)[:120])
+                await websocket.close(code=1011, reason=type(e).__name__)
         finally:
+            if vpn_watchdog is not None:
+                vpn_watchdog.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await vpn_watchdog
             # Unit 2: emit structured per-session stage timings.
             stage_timer.record(
                 "total_session",
@@ -7334,31 +7474,38 @@ class OpenAIHandlerMixin:
             source=outbound_source,
         )
 
-        logger.debug(f"[{request_id}] WS→HTTP fallback POST to {http_url}")
+        fallback_started = time.perf_counter()
+        logger.info("[%s] WS→HTTP fallback phase=connect outcome=started", request_id)
 
+        connect_timeout = max(1.0, getattr(self.config, "connect_timeout_seconds", 10))
+        connect_deadline = fallback_started + max(30, connect_timeout * 3)
         try:
-            retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
+            retry_attempts = (
+                max(1, getattr(self.config, "retry_max_attempts", 3))
+                if getattr(self.config, "retry_enabled", True)
+                else 1
+            )
             for http_attempt in range(retry_attempts):
+                headers_received = False
                 try:
-                    async with self.http_client.stream(
-                        "POST",
-                        http_url,
-                        headers=http_headers,
-                        content=outbound_bytes,
-                        timeout=120.0,
-                    ) as response:
+                    remaining = connect_deadline - time.perf_counter()
+                    if remaining <= 0:
+                        raise TimeoutError("HTTP fallback headers deadline reached")
+                    async with contextlib.AsyncExitStack() as stack:
+                        with anyio.fail_after(remaining):
+                            response = await stack.enter_async_context(self.http_client.stream(
+                                "POST",
+                                http_url,
+                                headers=http_headers,
+                                content=outbound_bytes,
+                                timeout=httpx.Timeout(120.0, connect=min(connect_timeout, remaining),
+                                                      pool=min(connect_timeout, remaining)),
+                            ))
+                        headers_received = True
                         if response.status_code != 200:
-                            error_body = b""
-                            async for chunk in response.aiter_bytes():
-                                error_body += chunk
-                                if len(error_body) > 2000:
-                                    break
-                            from headroom.proxy.helpers import safe_decode_for_logging
-
-                            error_text = safe_decode_for_logging(error_body)
                             logger.error(
-                                f"[{request_id}] WS→HTTP fallback got {response.status_code}: "
-                                f"{error_text[:500]}"
+                                f"[{request_id}] WS→HTTP fallback got {response.status_code} "
+                                f"(attempt={http_attempt + 1})"
                             )
                             # Send error as WS message so client sees it
                             error_event = {
@@ -7371,6 +7518,11 @@ class OpenAIHandlerMixin:
                             await websocket.send_text(json.dumps(error_event))
                             return
 
+                        logger.info(
+                            "[%s] WS→HTTP fallback phase=headers status=%d attempt=%d elapsed_ms=%.0f",
+                            request_id, response.status_code, http_attempt + 1,
+                            (time.perf_counter() - fallback_started) * 1000,
+                        )
                         # Refresh Codex /stats from the fallback response
                         # headers. We can't forward them onto the client 101
                         # (already accepted headerless on this arm), but /stats
@@ -7410,8 +7562,12 @@ class OpenAIHandlerMixin:
                                 with contextlib.suppress(Exception):
                                     await websocket.send_text(line[6:])
                         return
-                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as http_err:
-                    if http_attempt >= retry_attempts - 1:
+                except httpx.TransportError as http_err:
+                    if (
+                        headers_received
+                        or not can_retry_responses_post(http_err)
+                        or http_attempt >= retry_attempts - 1
+                    ):
                         raise
 
                     delay_with_jitter = jitter_delay_ms(
@@ -7421,18 +7577,27 @@ class OpenAIHandlerMixin:
                     )
                     logger.warning(
                         f"[{request_id}] WS→HTTP fallback connect failed "
-                        f"(attempt {http_attempt + 1}/{retry_attempts}): {http_err}; "
+                        f"(attempt {http_attempt + 1}/{retry_attempts}, "
+                        f"phase={transport_phase(http_err, 'headers')}, "
+                        f"error={type(http_err).__name__}); "
                         f"retrying in {delay_with_jitter:.0f}ms"
                     )
+                    if connect_deadline - time.perf_counter() <= delay_with_jitter / 1000:
+                        raise
                     await asyncio.sleep(delay_with_jitter / 1000)
 
         except Exception as http_err:
-            logger.error(f"[{request_id}] WS→HTTP fallback failed: {http_err}")
+            logger.error(
+                f"[{request_id}] WS→HTTP fallback failed "
+                f"(attempt={http_attempt + 1}, "
+                f"phase={transport_phase(http_err, 'read' if headers_received else 'headers')}, "
+                f"error={type(http_err).__name__})"
+            )
             error_event = {
                 "type": "error",
                 "error": {
                     "type": "server_error",
-                    "message": f"HTTP fallback failed: {http_err!s}"[:200],
+                    "message": f"HTTP fallback failed ({type(http_err).__name__})",
                 },
             }
             with contextlib.suppress(Exception):

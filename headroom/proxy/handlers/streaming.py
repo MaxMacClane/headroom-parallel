@@ -11,6 +11,7 @@ import json
 import logging
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.helpers import (
@@ -18,6 +19,8 @@ from headroom.proxy.helpers import (
     jitter_delay_ms,
     retry_after_ms,
 )
+
+from headroom.proxy.transport_retry import can_retry_responses_post, transport_phase
 
 if TYPE_CHECKING:
     from fastapi.responses import Response, StreamingResponse
@@ -28,6 +31,41 @@ import httpx
 from headroom.copilot_auth import apply_copilot_api_auth
 
 logger = logging.getLogger("headroom.proxy")
+
+
+def _usage_counter(value: Any) -> int | None:
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+        return int(value)
+    return None
+
+
+def _record_openai_stream_text(
+    stream_state: dict[str, Any], event_type: str | None, data: dict[str, Any]
+) -> None:
+    if event_type == "response.completed":
+        stream_state["openai_output_finished"] = True
+    elif event_type in {"response.incomplete", "response.failed"}:
+        stream_state["openai_output_incomplete"] = True
+    deltas = [data.get("delta")] if event_type == "response.output_text.delta" else []
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if isinstance(delta, dict):
+                deltas.append(delta.get("content"))
+                if any(delta.get(key) for key in ("tool_calls", "function_call", "refusal", "reasoning_content")):
+                    stream_state["openai_non_text_output"] = True
+    item = data.get("item")
+    if (
+        event_type in {"response.function_call_arguments.delta", "response.refusal.delta"}
+        or (isinstance(item, dict) and item.get("type") == "function_call")
+    ):
+        stream_state["openai_non_text_output"] = True
+    stream_state["openai_text_bytes"] = stream_state.get("openai_text_bytes", 0) + sum(
+        len(delta.encode("utf-8", errors="replace")) for delta in deltas if isinstance(delta, str)
+    )
 
 
 def _parse_completion_tokens_from_sse_chunk(chunk_bytes: bytes) -> int | None:
@@ -261,7 +299,9 @@ class StreamingMixin:
         # since ``buffer`` is the same ``bytearray`` object held by
         # ``stream_state``, no reassignment is needed.
         events = parse_sse_events_from_byte_buffer(buffer)
-        for _event_name, data_str in events:
+        for event_name, data_str in events:
+            if data_str == "[DONE]" and provider == "openai":
+                stream_state["openai_output_finished"] = True
             if not data_str or data_str == "[DONE]":
                 continue
 
@@ -270,6 +310,8 @@ class StreamingMixin:
             except json.JSONDecodeError:
                 continue
 
+            if not isinstance(data, dict):
+                continue
             if provider == "anthropic":
                 event_type = data.get("type", "")
                 if event_type == "message_start":
@@ -299,39 +341,31 @@ class StreamingMixin:
                         usage_found["output_tokens"] = delta_usage.get("output_tokens", 0)
 
             elif provider == "openai":
-                chunk_usage = data.get("usage")
-                if not isinstance(chunk_usage, dict):
-                    response = data.get("response")
-                    if isinstance(response, dict):
-                        chunk_usage = response.get("usage")
-                if isinstance(chunk_usage, dict):
-
-                    def _usage_int(value: Any) -> int:
-                        try:
-                            return max(int(value), 0)
-                        except (TypeError, ValueError):
-                            return 0
-
-                    # Chat Completions streams report prompt/completion tokens.
-                    # Responses streams report input/output tokens under
-                    # response.usage on response.completed.
-                    input_tokens = chunk_usage.get("prompt_tokens")
-                    if input_tokens is None:
-                        input_tokens = chunk_usage.get("input_tokens", 0)
-                    output_tokens = chunk_usage.get("completion_tokens")
-                    if output_tokens is None:
-                        output_tokens = chunk_usage.get("output_tokens", 0)
-                    usage_found["input_tokens"] = _usage_int(input_tokens)
-                    usage_found["output_tokens"] = _usage_int(output_tokens)
-                    details = (
-                        chunk_usage.get("prompt_tokens_details")
-                        or chunk_usage.get("input_tokens_details")
-                        or {}
-                    )
-                    if isinstance(details, dict):
-                        usage_found["cache_read_input_tokens"] = _usage_int(
-                            details.get("cached_tokens")
-                        )
+                event_type = data.get("type")
+                if not isinstance(event_type, str):
+                    event_type = event_name
+                _record_openai_stream_text(stream_state, event_type, data)
+                response = data.get("response")
+                nested_usage = response.get("usage") if isinstance(response, dict) else None
+                for usage in (data.get("usage"), nested_usage):
+                    if not isinstance(usage, dict):
+                        continue
+                    for target, aliases in (
+                        ("input_tokens", ("prompt_tokens", "input_tokens")),
+                        ("output_tokens", ("completion_tokens", "output_tokens")),
+                    ):
+                        for key in aliases:
+                            value = _usage_counter(usage.get(key))
+                            if value is not None:
+                                usage_found[target] = value
+                                break
+                    for key in ("prompt_tokens_details", "input_tokens_details"):
+                        details = usage.get(key)
+                        if isinstance(details, dict):
+                            value = _usage_counter(details.get("cached_tokens"))
+                            if value is not None:
+                                usage_found["cache_read_input_tokens"] = value
+                                break
 
             elif provider == "gemini":
                 usage_meta = data.get("usageMetadata")
@@ -826,7 +860,14 @@ class StreamingMixin:
         sse_buffer = stream_state.get("sse_buffer")
         if isinstance(sse_buffer, bytearray) and len(sse_buffer) > 0:
             sse_buffer.extend(b"\n\n")
-            late_usage = self._parse_sse_usage_from_buffer(stream_state, provider) or {}
+            try:
+                late_usage = self._parse_sse_usage_from_buffer(stream_state, provider) or {}
+            except UnicodeDecodeError:
+                logger.warning(
+                    "[%s] Invalid SSE data phase=finalize error=UnicodeDecodeError",
+                    request_id,
+                )
+                late_usage = {}
             for key in (
                 "input_tokens",
                 "output_tokens",
@@ -841,11 +882,27 @@ class StreamingMixin:
                 # Only fill in unset (None) or default-zero slots so a
                 # real cache_read=0 from earlier in the stream isn't
                 # clobbered by a later partial event.
-                if current is None or current == 0:
+                if current is None or current == 0 or (provider == "openai" and key == "output_tokens"):
                     stream_state[key] = late_usage[key]
 
         output_tokens = stream_state["output_tokens"]
-        if output_tokens is None:
+        output_tokens_source = None
+        if provider == "openai":
+            if output_tokens is not None:
+                output_tokens_source = "actual"
+            elif (
+                stream_state.get("openai_output_finished")
+                and not stream_state.get("openai_output_incomplete")
+                and not stream_state.get("openai_non_text_output")
+                and stream_state.get("openai_text_bytes", 0)
+            ):
+                output_tokens = (stream_state["openai_text_bytes"] + 3) // 4
+                output_tokens_source = "estimated"
+            else:
+                output_tokens = 0
+                output_tokens_source = "unknown"
+        elif output_tokens is None:
+            # Preserve the other providers' historical estimate.
             output_tokens = stream_state["total_bytes"] // 40
             logger.warning(
                 f"[{request_id}] Could not parse output_tokens from SSE, "
@@ -936,6 +993,7 @@ class StreamingMixin:
             original_tokens=effective_original_tokens,
             optimized_tokens=effective_optimized_tokens,
             output_tokens=output_tokens,
+            output_tokens_source=output_tokens_source,
             tokens_saved=tokens_saved,
             transforms_applied=transforms_applied,
             total_latency_ms=total_latency,
@@ -1146,8 +1204,21 @@ class StreamingMixin:
         # Open connection before generator to capture upstream response headers
         # (needed to forward ratelimit headers to the client via StreamingResponse)
         assert self.http_client is not None, "http_client must be initialized before streaming"
+        from headroom.proxy.vpn_transport import VPNBindingError
+
+        responses_post = provider == "openai" and urlsplit(url).path.rstrip("/").endswith(
+            ("/responses", "/responses/lite")
+        )
+        header_deadline = (
+            time.monotonic() + max(1.0, float(self.config.request_timeout_seconds))
+            if responses_post else None
+        )
         try:
-            retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
+            retry_attempts = (
+                max(1, getattr(self.config, "retry_max_attempts", 3))
+                if getattr(self.config, "retry_enabled", True)
+                else 1
+            )
             upstream_response = None
             last_connect_error = None
 
@@ -1156,7 +1227,18 @@ class StreamingMixin:
                     _upstream_req = self.http_client.build_request(
                         "POST", url, content=outbound_bytes, headers=outbound_headers
                     )
-                    upstream_response = await self.http_client.send(_upstream_req, stream=True)
+                    if header_deadline is None:
+                        upstream_response = await self.http_client.send(_upstream_req, stream=True)
+                    else:
+                        remaining = header_deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise httpx.ReadTimeout("Responses headers deadline reached")
+                        try:
+                            upstream_response = await asyncio.wait_for(
+                                self.http_client.send(_upstream_req, stream=True), remaining
+                            )
+                        except asyncio.TimeoutError:
+                            raise httpx.ReadTimeout("Responses headers deadline reached") from None
                     if _codex_wire_debug:
                         capture_codex_wire_debug(
                             "http_stream_upstream_response_headers",
@@ -1184,23 +1266,26 @@ class StreamingMixin:
                             self.config.retry_max_delay_ms,
                             attempt,
                         )
-                        await upstream_response.aclose()
+                        if (
+                            header_deadline is not None
+                            and header_deadline - time.monotonic() <= delay_with_jitter / 1000
+                        ):
+                            break
                         logger.warning(
                             f"[{request_id}] Upstream {upstream_response.status_code} "
                             f"(attempt {attempt + 1}/{retry_attempts}), "
                             f"retrying in {delay_with_jitter:.0f}ms"
                         )
+                        await upstream_response.aclose()
                         await asyncio.sleep(delay_with_jitter / 1000)
                         continue
                     break
-                # Retry any transport-level failure while opening the upstream
-                # stream — including HTTP/2 protocol errors (Local/RemoteProtocol
-                # `StreamReset`) from a poisoned shared h2 connection. This runs
-                # before any body byte is forwarded to the client, so re-sending
-                # on a fresh connection is safe and avoids a 502. (#1639)
                 except httpx.TransportError as e:
                     last_connect_error = e
-                    if attempt >= retry_attempts - 1:
+                    if (
+                        attempt >= retry_attempts - 1
+                        or (responses_post and not can_retry_responses_post(e))
+                    ):
                         raise
 
                     delay_with_jitter = jitter_delay_ms(
@@ -1208,9 +1293,15 @@ class StreamingMixin:
                         self.config.retry_max_delay_ms,
                         attempt,
                     )
+                    if (
+                        header_deadline is not None
+                        and header_deadline - time.monotonic() <= delay_with_jitter / 1000
+                    ):
+                        raise
                     logger.warning(
                         f"[{request_id}] Connection error to upstream API "
-                        f"(attempt {attempt + 1}/{retry_attempts}): {e!r}; "
+                        f"(attempt {attempt + 1}/{retry_attempts}, "
+                        f"phase={transport_phase(e, 'headers')}, error={type(e).__name__}); "
                         f"retrying in {delay_with_jitter:.0f}ms"
                     )
                     await asyncio.sleep(delay_with_jitter / 1000)
@@ -1220,9 +1311,13 @@ class StreamingMixin:
         # Retries exhausted (or a transport failure escaped the loop): emit a
         # clean SSE error instead of letting an h2 StreamReset bubble up as a
         # 502. Covers ConnectError/timeouts and Local/RemoteProtocolError. (#1639)
-        except httpx.TransportError as e:
-            error_msg = str(e) or repr(e)
-            logger.error(f"[{request_id}] Connection error to upstream API: {error_msg}")
+        except (httpx.TransportError, VPNBindingError) as e:
+            error_type = type(e).__name__
+            error_msg = str(e) if isinstance(e, VPNBindingError) else error_type
+            logger.error(
+                "[%s] Connection error to upstream API phase=%s error=%s",
+                request_id, transport_phase(e, "headers"), error_type,
+            )
 
             async def _error_gen():
                 error_event = {
@@ -1255,10 +1350,9 @@ class StreamingMixin:
 
         if upstream_response.status_code >= 400:
             logger.warning(
-                "[%s] Forwarding upstream streaming error status=%s url=%s",
+                "[%s] Forwarding upstream streaming error status=%s",
                 request_id,
                 upstream_response.status_code,
-                url,
             )
             response_headers = dict(upstream_response.headers)
             response_headers.pop("content-length", None)
@@ -1270,17 +1364,15 @@ class StreamingMixin:
                 error_content = await upstream_response.aread()
             except Exception as read_error:
                 logger.warning(
-                    "[%s] Failed reading upstream error body status=%s url=%s error=%s",
+                    "[%s] Failed reading upstream error body status=%s error=%s",
                     request_id,
                     upstream_response.status_code,
-                    url,
-                    read_error,
+                    type(read_error).__name__,
                 )
                 error_content = json.dumps(
                     {
                         "error": {
                             "message": "Failed to read upstream error response body",
-                            "details": str(read_error),
                         }
                     }
                 ).encode("utf-8")
@@ -1542,27 +1634,35 @@ class StreamingMixin:
                     )
                 completed_normally = True
 
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
-                logger.error(f"[{request_id}] Connection error to upstream API: {e}")
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    "[%s] Upstream HTTP error phase=read status=%d",
+                    request_id,
+                    e.response.status_code,
+                )
+                yield e.response.content
+            except Exception as error:
+                phase = transport_phase(error, "read")
+                error_type = type(error).__name__
+                logger.error(
+                    "[%s] Upstream stream failed phase=%s error=%s",
+                    request_id,
+                    phase,
+                    error_type,
+                )
+                is_connect_error = isinstance(
+                    error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                )
                 error_event = {
                     "type": "error",
                     "error": {
-                        "type": "connection_error",
-                        "message": f"Failed to connect to upstream API: {e}",
+                        "type": "connection_error" if is_connect_error else "api_error",
+                        "message": f"Upstream stream failed ({error_type})",
                     },
                 }
-                yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
-            except httpx.HTTPStatusError as e:
-                logger.error(f"[{request_id}] HTTP error from upstream API: {e}")
-                # Forward the upstream error response
-                yield e.response.content
-            except Exception as e:
-                logger.error(f"[{request_id}] Unexpected streaming error: {e}")
-                error_event = {
-                    "type": "error",
-                    "error": {"type": "api_error", "message": str(e)},
-                }
-                yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
+                # Separate this error event from any incomplete upstream event.
+                prefix = "\n\n" if stream_state["sse_buffer"] else ""
+                yield f"{prefix}event: error\ndata: {json.dumps(error_event)}\n\n".encode()
             finally:
                 pending_messages = self._cleanup_mid_turn_stream(
                     session_key,
