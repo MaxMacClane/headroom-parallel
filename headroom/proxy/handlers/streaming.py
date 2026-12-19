@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -19,7 +20,6 @@ from headroom.proxy.helpers import (
     jitter_delay_ms,
     retry_after_ms,
 )
-
 from headroom.proxy.transport_retry import can_retry_responses_post, transport_phase
 
 if TYPE_CHECKING:
@@ -50,6 +50,25 @@ def _responses_failure_sse(state: dict[str, Any], code: str, message: str) -> by
     state["failure_status"] = 504 if code == "upstream_timeout" else 502
     data = json.dumps(responses_failure(code, message)).encode()
     return b"event: response.failed\ndata: " + data + b"\n\n"
+
+
+async def _encode_codex_upload(data: bytes, request_id: str) -> bytes:
+    """Try a single fresh frame before POST. No retries after a rejection."""
+    import zstandard
+
+    started = time.monotonic()
+    try:
+        encoded = await asyncio.to_thread(zstandard.ZstdCompressor(level=1).compress, data)
+    except zstandard.ZstdError as exc:
+        logger.warning("[%s] Codex upload compression failed error=%s", request_id, type(exc).__name__)
+        return data
+    if len(encoded) >= len(data):
+        return data
+    logger.info(
+        "[%s] Codex upload encoding=zstd json_bytes=%d wire_bytes=%d encode_ms=%.1f",
+        request_id, len(data), len(encoded), (time.monotonic() - started) * 1000,
+    )
+    return encoded
 
 
 def _usage_counter(value: Any) -> int | None:
@@ -1061,6 +1080,7 @@ class StreamingMixin:
         outcome_provider: str | None = None,
         waste_signals: dict[str, int] | None = None,
         session_key: str | None = None,
+        codex_zstd_input: bool = False,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1106,6 +1126,7 @@ class StreamingMixin:
                 outcome_provider=outcome_provider,
                 waste_signals=waste_signals,
                 session_key=session_key,
+                codex_zstd_input=codex_zstd_input,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1136,6 +1157,7 @@ class StreamingMixin:
         outcome_provider: str | None,
         waste_signals: dict[str, int] | None,
         session_key: str,
+        codex_zstd_input: bool = False,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1231,6 +1253,42 @@ class StreamingMixin:
         responses_post = provider == "openai" and urlsplit(url).path.rstrip("/").endswith(
             ("/responses", "/responses/lite")
         )
+        # Keep decoded bytes as the default. Only a stand explicitly opted
+        # into the experiment may re-encode a large Codex subscription POST.
+        json_size = len(outbound_bytes)
+        if (
+            responses_post
+            and codex_zstd_input
+            and 1024**2 <= json_size <= 64 * 1024**2
+            and os.getenv("HEADROOM_CODEX_HTTP_ZSTD") == "1"
+        ):
+            from headroom.providers.codex.responses import codex_responses_http_url
+
+            if url == codex_responses_http_url():
+                outbound_bytes = await _encode_codex_upload(outbound_bytes, request_id)
+                if len(outbound_bytes) < json_size:
+                    outbound_headers.pop("content-length", None)
+                    outbound_headers["content-encoding"] = "zstd"
+
+        # Trace only transport milestones. The event payload can include
+        # credentials. Never store it or pass it to a logger.
+        wire_size = len(outbound_bytes)
+        phase: str | None = None
+        upload_started: float | None = None
+
+        async def trace_upload(name: str, _info: dict[str, Any]) -> None:
+            nonlocal phase, upload_started
+            if name.endswith(".send_request_body.started"):
+                phase = "upload"
+                upload_started = time.monotonic()
+            elif name.endswith(".send_request_body.complete"):
+                phase = "await_headers"
+                if upload_started is not None and json_size >= 1024**2:
+                    logger.info(
+                        "[%s] Responses upload complete wire_bytes=%d upload_ms=%.1f",
+                        request_id, wire_size, (time.monotonic() - upload_started) * 1000,
+                    )
+
         header_deadline = (
             time.monotonic() + max(1.0, float(self.config.request_timeout_seconds))
             if responses_post else None
@@ -1252,6 +1310,9 @@ class StreamingMixin:
                     if header_deadline is None:
                         upstream_response = await self.http_client.send(_upstream_req, stream=True)
                     else:
+                        phase = None
+                        upload_started = None
+                        _upstream_req.extensions.setdefault("trace", trace_upload)
                         remaining = header_deadline - time.monotonic()
                         if remaining <= 0:
                             raise httpx.ReadTimeout("Responses headers deadline reached")
@@ -1337,7 +1398,7 @@ class StreamingMixin:
             error_msg = str(e) if isinstance(e, VPNBindingError) else error_type
             logger.error(
                 "[%s] Connection error to upstream API phase=%s error=%s",
-                request_id, transport_phase(e, "headers"), error_type,
+                request_id, phase or transport_phase(e, "headers"), error_type,
             )
 
             if responses_post:

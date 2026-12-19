@@ -27,10 +27,10 @@ from headroom.proxy.handlers.streaming import RESPONSES_TERMINALS, responses_fai
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
     MAX_SSE_BUFFER_SIZE,
-    parse_sse_events_from_byte_buffer,
     _headroom_bypass_enabled,
     extract_tags,
     jitter_delay_ms,
+    parse_sse_events_from_byte_buffer,
 )
 from headroom.proxy.loopback_guard import is_loopback_host
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
@@ -4043,19 +4043,10 @@ class OpenAIHandlerMixin:
         headers = dict(request.headers.items())
         headers.pop("host", None)
         headers.pop("content-length", None)
-        # The parsed request body has already been content-decoded. Remove
-        # entity headers that described the client-to-proxy wire body.
-        headers.pop("content-encoding", None)
+        # Entity headers only describe the inbound wire representation.
+        input_encoding = headers.pop("content-encoding", "").strip().lower()
         headers.pop("transfer-encoding", None)
-        # Strip accept-encoding so httpx negotiates its own encoding.
-        # Cloudflare Workers forward "br, zstd" which OpenAI may honor;
-        # if httpx lacks brotli support the response body is undecipherable → 502.
         headers.pop("accept-encoding", None)
-        # Strip content-encoding: read_request_json_with_bytes already decoded
-        # the inbound body (zstd/gzip/deflate/br), so the bytes we forward are
-        # plain. Leaving a stale content-encoding header makes the upstream try
-        # to decompress already-decoded JSON and reject it with HTTP 400 (#1542).
-        headers.pop("content-encoding", None)
         tags = extract_tags(headers)
         client = classify_client(headers)
 
@@ -4582,6 +4573,7 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     memory_user_id=memory_user_id,
                     memory_request_ctx=memory_request_ctx,
+                    codex_zstd_input=is_chatgpt_auth and input_encoding in ("zstd", "zstandard"),
                     original_body_bytes=original_body_bytes,
                     body_mutated=body_mutation_tracker.mutated,
                     mutation_reasons=body_mutation_tracker.reasons,
