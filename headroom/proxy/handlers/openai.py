@@ -4374,6 +4374,7 @@ class OpenAIHandlerMixin:
         # CompressionUnits and routing them through ContentRouter. Policy
         # gating already happened upstream (auth_mode classify,
         # CompressionPolicy resolve at request entry).
+        compression_deadline_at = time.monotonic() + COMPRESSION_TIMEOUT_SECONDS
         if self.config.optimize and not _bypass:
             try:
                 (
@@ -4519,14 +4520,29 @@ class OpenAIHandlerMixin:
             try:
                 from headroom.parser import parse_messages
 
-                _, _, _waste = parse_messages(
-                    _responses_input_to_waste_messages(instructions, input_data),
-                    tokenizer,
+                def collect_waste() -> dict[str, int] | None:
+                    _, _, waste = parse_messages(
+                        _responses_input_to_waste_messages(instructions, input_data),
+                        tokenizer,
+                    )
+                    return waste.to_dict() if waste.total() > 0 else None
+
+                # Tokenizing large tool outputs synchronously stalls unrelated
+                # streams. Reuse the bounded workers and the remaining budget.
+                if len(original_body_bytes) >= 1024**2:
+                    remaining = compression_deadline_at - time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    waste_signals_dict = await self._run_compression_in_executor(
+                        collect_waste, timeout=remaining
+                    )
+                else:
+                    waste_signals_dict = collect_waste()
+            except Exception as exc:
+                logger.warning(
+                    "[%s] Responses telemetry skipped phase=waste_signals error=%s",
+                    request_id, type(exc).__name__,
                 )
-                if _waste.total() > 0:
-                    waste_signals_dict = _waste.to_dict()
-            except Exception:
-                pass
 
         # CCR: a stream:true request whose tool list carries headroom_retrieve
         # can't be intercepted mid-SSE-stream without full event-level

@@ -324,3 +324,61 @@ async def test_ws_memory_never_marks_failed_turn_completed(kind):
     assert ws.sent_text == [CREATED, end]
     assert h.metrics.termination_causes == ["upstream_disconnect"]
     assert h.ws_sessions.active_count() == h.metrics.active_relay_tasks == 0
+
+
+@pytest.mark.parametrize("saturated", [False, True])
+def test_large_telemetry_keeps_stream_loop_free(monkeypatch, caplog, saturated):
+    import threading
+    from types import SimpleNamespace
+
+    from fastapi.responses import Response
+    from fastapi.testclient import TestClient
+
+    import headroom.parser
+    from tests.test_codex_responses_passthrough_bytes import _make_client
+
+    app = _make_client(optimize=True)
+    proxy = app.state.proxy
+    threads = {}
+    signals = []
+
+    async def compress(body, **kwargs):
+        threads["loop"] = threading.get_ident()
+        return body, True, 101, [], None, 1100000, 1099500, 1000, {}
+
+    def parse(messages, tokenizer):
+        threads["parse"] = threading.get_ident()
+        return None, None, SimpleNamespace(total=lambda: 42, to_dict=lambda: {"reread_tokens": 42})
+
+    async def stream(*args, **kwargs):
+        signals.append(kwargs["waste_signals"])
+        return Response(event(DONE), media_type="text/event-stream")
+
+    monkeypatch.setattr(proxy, "_compress_openai_responses_payload_in_executor", compress)
+    monkeypatch.setattr(proxy, "_stream_response", stream)
+    monkeypatch.setattr(headroom.parser, "parse_messages", parse)
+    if saturated:
+        monkeypatch.setattr(proxy, "_compression_pending_limit", 0)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/responses",
+            headers={"authorization": "Bearer synthetic"},
+            json={
+                "model": "gpt-5.4",
+                "stream": True,
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "synthetic",
+                        "output": "synthetic " * 110000,
+                    }
+                ],
+            },
+        )
+    assert r.status_code == 200 and r.content == event(DONE)
+    if saturated:
+        assert signals == [None] and "parse" not in threads
+        assert "phase=waste_signals" in caplog.text
+    else:
+        assert signals == [{"reread_tokens": 42}]
+        assert threads["parse"] != threads["loop"]
