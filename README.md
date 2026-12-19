@@ -1,3 +1,5 @@
+> **Local macOS branch** · [Codex stability, launch profile, recovery points and test history](docs/CODEX_STABILITY.md)
+
 <div align="center"><pre>
   ██╗  ██╗███████╗ █████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗
   ██║  ██║██╔════╝██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔═══██╗████╗ ████║
