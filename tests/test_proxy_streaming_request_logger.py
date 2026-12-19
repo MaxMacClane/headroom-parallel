@@ -24,6 +24,7 @@ def _build_proxy_with_real_logger(*, log_full_messages: bool) -> HeadroomProxy:
     proxy.http_client = MagicMock(spec=httpx.AsyncClient)
     proxy.metrics = MagicMock()
     proxy.metrics.record_request = AsyncMock(return_value=None)
+    proxy.metrics.record_failed = AsyncMock(return_value=None)
     proxy.cost_tracker = MagicMock()
     proxy.cost_tracker.record_tokens.return_value = None
     proxy.memory_manager = None

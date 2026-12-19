@@ -23,8 +23,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlparse
 
+from headroom.proxy.handlers.streaming import RESPONSES_TERMINALS, responses_failure
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
+    MAX_SSE_BUFFER_SIZE,
+    parse_sse_events_from_byte_buffer,
     _headroom_bypass_enabled,
     extract_tags,
     jitter_delay_ms,
@@ -6132,6 +6135,7 @@ class OpenAIHandlerMixin:
                     # "upstream iterator ended" default.
                     response_completed_seen = False
                     response_pending = True
+                    turn_cancelled = False
                     # Captures the first exception surfaced by the
                     # inner relay ``except`` blocks so the outer
                     # classifier can still tell ``upstream_error``
@@ -6386,6 +6390,7 @@ class OpenAIHandlerMixin:
 
                     async def _client_to_upstream() -> None:
                         nonlocal client_relay_error, ws_response_create_frames, response_pending
+                        nonlocal response_completed_seen, turn_cancelled
                         nonlocal ws_client_frames_total, ws_cancel_frames
                         nonlocal ws_frames_compressed
                         nonlocal ws_last_client_frame_type, ws_client_disconnect_seen
@@ -6409,6 +6414,7 @@ class OpenAIHandlerMixin:
                                 )
                                 if ws_last_client_frame_type == "response.cancel":
                                     ws_cancel_frames += 1
+                                    turn_cancelled = True
                                     logger.info(
                                         "[%s] WS client sent response.cancel "
                                         "session_id=%s frame=%d cancels=%d",
@@ -6503,6 +6509,8 @@ class OpenAIHandlerMixin:
                                     pinned_vpn.check_interface()
                                 if ws_last_client_frame_type == "response.create":
                                     response_pending = True
+                                    response_completed_seen = False
+                                    turn_cancelled = False
                                 await upstream.send(_strip_codex_lite_metadata(msg))
                         except asyncio.CancelledError:
                             # Explicit cancel from the outer
@@ -6803,13 +6811,9 @@ class OpenAIHandlerMixin:
                                     continue
 
                                 event_type = event.get("type", "")
-                                if event_type in (
-                                    "response.completed",
-                                    "response.failed",
-                                    "response.incomplete",
-                                    "response.cancelled",
-                                ):
+                                if event_type in RESPONSES_TERMINALS:
                                     response_pending = False
+                                    response_completed_seen = event_type == "response.completed"
                                 ws_last_upstream_frame_type = str(event_type or "unknown")
                                 logger.debug(
                                     "[%s] WS upstream frame session_id=%s frame=%d type=%s",
@@ -6946,6 +6950,7 @@ class OpenAIHandlerMixin:
                                             if pinned_vpn is not None:
                                                 pinned_vpn.check_interface()
                                             response_pending = True
+                                            response_completed_seen = False
                                             await upstream.send(json.dumps(cont))
                                             logger.info(
                                                 f"[{request_id}] WS Memory: Sent continuation "
@@ -6958,6 +6963,11 @@ class OpenAIHandlerMixin:
 
                                 # --- Phase 2b: Pass-through mode ---
                                 await websocket.send_text(msg_str)
+
+                            # A clean WS close is still a failed turn when its terminal
+                            # event is missing. A prior turn cannot complete this one.
+                            if response_pending and not turn_cancelled:
+                                raise EOFError("Responses WebSocket ended before completion")
 
                         except asyncio.CancelledError:
                             raise
@@ -6977,14 +6987,12 @@ class OpenAIHandlerMixin:
                                     error_type,
                                     close_code if isinstance(close_code, int) else None,
                                 )
-                                if response_pending:
-                                    error_event = {
-                                        "type": "error",
-                                        "error": {
-                                            "type": "upstream_error",
-                                            "message": f"Upstream WebSocket interrupted ({error_type})",
-                                        },
-                                    }
+                                if response_pending and not turn_cancelled:
+                                    error_event = responses_failure(
+                                        "upstream_eof" if isinstance(relay_err, EOFError)
+                                        else "upstream_error",
+                                        f"Upstream WebSocket interrupted ({error_type})",
+                                    )
                                     with contextlib.suppress(Exception):
                                         await websocket.send_text(json.dumps(error_event))
                         finally:
@@ -7093,7 +7101,7 @@ class OpenAIHandlerMixin:
                                         type(exc).__name__,
                                     )
                         if (
-                            ws_cancel_frames > 0
+                            turn_cancelled
                             and not response_completed_seen
                             and termination_cause
                             in {"upstream_disconnect", "client_disconnect", "unknown"}
@@ -7408,7 +7416,7 @@ class OpenAIHandlerMixin:
 
         Converts the WS ``response.create`` message to an HTTP POST to
         ``/v1/responses?stream=true``, reads SSE events, and relays each
-        ``data:`` line as a WS text message to the client.  This makes
+        complete event as a WS text message to the client. This makes
         Codex work immediately instead of exhausting its WS retry budget.
         """
         # Route to correct endpoint based on auth mode
@@ -7475,6 +7483,7 @@ class OpenAIHandlerMixin:
         )
 
         fallback_started = time.perf_counter()
+        close_code = 1000
         logger.info("[%s] WS→HTTP fallback phase=connect outcome=started", request_id)
 
         connect_timeout = max(1.0, getattr(self.config, "connect_timeout_seconds", 10))
@@ -7534,34 +7543,26 @@ class OpenAIHandlerMixin:
 
                             get_codex_rate_limit_state().update_from_headers(dict(response.headers))
 
-                        # Relay SSE events as WS text messages
-                        buffer = ""
+                        # HTTP chunks and data lines are not WS frames. Parse complete
+                        # events using the same bounded splitter as direct streaming.
+                        buffer = bytearray()
                         async for chunk in response.aiter_text():
-                            buffer += chunk
-                            while "\n" in buffer:
-                                line, buffer = buffer.split("\n", 1)
-                                line = line.strip()
-                                if not line:
+                            buffer.extend(chunk.encode("utf-8"))
+                            for _, data in parse_sse_events_from_byte_buffer(buffer):
+                                if not data or data == "[DONE]":
                                     continue
-                                if line.startswith("data: "):
-                                    data = line[6:]
-                                    if data == "[DONE]":
-                                        continue
-                                    try:
-                                        await websocket.send_text(data)
-                                    except Exception:
-                                        return
-                                elif line.startswith("event: "):
-                                    # SSE event type — skip, the data line contains the type
-                                    continue
-
-                        # Flush any remaining data in buffer
-                        for line in buffer.strip().splitlines():
-                            line = line.strip()
-                            if line.startswith("data: ") and line[6:] != "[DONE]":
-                                with contextlib.suppress(Exception):
-                                    await websocket.send_text(line[6:])
-                        return
+                                event = json.loads(data)
+                                if not isinstance(event, dict):
+                                    raise ValueError("Invalid Responses SSE event")
+                                try:
+                                    await websocket.send_text(data)
+                                except Exception:
+                                    return
+                                if event.get("type") in RESPONSES_TERMINALS:
+                                    return
+                            if len(buffer) > MAX_SSE_BUFFER_SIZE:
+                                raise ValueError("Incomplete SSE event exceeds buffer limit")
+                        raise EOFError("Responses fallback ended before completion")
                 except httpx.TransportError as http_err:
                     if (
                         headers_received
@@ -7593,18 +7594,16 @@ class OpenAIHandlerMixin:
                 f"phase={transport_phase(http_err, 'read' if headers_received else 'headers')}, "
                 f"error={type(http_err).__name__})"
             )
-            error_event = {
-                "type": "error",
-                "error": {
-                    "type": "server_error",
-                    "message": f"HTTP fallback failed ({type(http_err).__name__})",
-                },
-            }
+            close_code = 1011
+            error_event = responses_failure(
+                "upstream_eof" if isinstance(http_err, EOFError) else "upstream_error",
+                f"HTTP fallback failed ({type(http_err).__name__})",
+            )
             with contextlib.suppress(Exception):
                 await websocket.send_text(json.dumps(error_event))
         finally:
             with contextlib.suppress(Exception):
-                await websocket.close()
+                await websocket.close(code=close_code)
 
     async def handle_compress(self, request: Request) -> JSONResponse:
         """Compress messages without calling an LLM.

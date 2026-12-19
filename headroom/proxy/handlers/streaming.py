@@ -33,6 +33,25 @@ from headroom.copilot_auth import apply_copilot_api_auth
 logger = logging.getLogger("headroom.proxy")
 
 
+RESPONSES_TERMINALS = frozenset({
+    "response.completed", "response.failed", "response.incomplete", "response.cancelled", "error"
+})
+
+
+def responses_failure(code: str, message: str) -> dict[str, Any]:
+    """Codex surfaces response.failed, but can ignore a generic SSE error event."""
+    return {
+        "type": "response.failed",
+        "response": {"status": "failed", "error": {"code": code, "message": message}},
+    }
+
+
+def _responses_failure_sse(state: dict[str, Any], code: str, message: str) -> bytes:
+    state["failure_status"] = 504 if code == "upstream_timeout" else 502
+    data = json.dumps(responses_failure(code, message)).encode()
+    return b"event: response.failed\ndata: " + data + b"\n\n"
+
+
 def _usage_counter(value: Any) -> int | None:
     if type(value) is int:
         return value if value >= 0 else None
@@ -344,6 +363,8 @@ class StreamingMixin:
                 event_type = data.get("type")
                 if not isinstance(event_type, str):
                     event_type = event_name
+                if event_type in RESPONSES_TERMINALS:
+                    stream_state.setdefault("responses_terminal", event_type)
                 _record_openai_stream_text(stream_state, event_type, data)
                 response = data.get("response")
                 nested_usage = response.get("usage") if isinstance(response, dict) else None
@@ -987,6 +1008,7 @@ class StreamingMixin:
         # happening (issue #455).
         outcome = RequestOutcome.from_stream(
             body=body,
+            status_code=stream_state.get("failure_status", 200),
             provider=outcome_provider,
             model=model,
             request_id=request_id,
@@ -1308,9 +1330,8 @@ class StreamingMixin:
 
             if upstream_response is None:
                 raise last_connect_error or RuntimeError("upstream connection did not start")
-        # Retries exhausted (or a transport failure escaped the loop): emit a
-        # clean SSE error instead of letting an h2 StreamReset bubble up as a
-        # 502. Covers ConnectError/timeouts and Local/RemoteProtocolError. (#1639)
+        # Responses clients need an HTTP status before streaming has begun.
+        # Other endpoints retain the existing SSE error contract.
         except (httpx.TransportError, VPNBindingError) as e:
             error_type = type(e).__name__
             error_msg = str(e) if isinstance(e, VPNBindingError) else error_type
@@ -1318,6 +1339,27 @@ class StreamingMixin:
                 "[%s] Connection error to upstream API phase=%s error=%s",
                 request_id, transport_phase(e, "headers"), error_type,
             )
+
+            if responses_post:
+                from fastapi.responses import JSONResponse
+
+                # Before response.start we can still return a real HTTP error.
+                # Do not retry an ambiguous POST or expose exception text.
+                if isinstance(e, httpx.TimeoutException):
+                    status, code = 504, "upstream_timeout"
+                    message = f"Responses upstream timed out before headers ({error_type})"
+                elif isinstance(e, VPNBindingError):
+                    status, code = 502, "vpn_binding_failed"
+                    message = "Responses VPN binding failed before upstream headers"
+                else:
+                    status, code = 502, "upstream_connection_error"
+                    message = f"Responses connection failed before upstream headers ({error_type})"
+                self._cleanup_mid_turn_stream(session_key)
+                await self.metrics.record_failed(provider=outcome_provider or provider)
+                return JSONResponse(
+                    {"error": {"type": "connection_error", "code": code, "message": message}},
+                    status_code=status,
+                )
 
             async def _error_gen():
                 error_event = {
@@ -1403,6 +1445,8 @@ class StreamingMixin:
                     status_code=upstream_response.status_code,
                 )
 
+            if responses_post:
+                stream_state["failure_status"] = upstream_response.status_code
             stream_state["total_bytes"] = len(error_content)
             await self._finalize_stream_response(
                 body=body,
@@ -1460,6 +1504,7 @@ class StreamingMixin:
             # corrupted strings.
             full_sse_bytes = bytearray()
             parsed_response = None  # Set by memory block; used by CCR + prefix tracker
+            stream_state["iterator_started"] = True
             completed_normally = False
             pending_messages: list[dict] = []
 
@@ -1478,23 +1523,34 @@ class StreamingMixin:
                         # buffer is a ``bytearray`` and event boundaries
                         # are located in bytes; decoding happens per
                         # complete event in the SSE splitter helper.
-                        stream_state["sse_buffer"].extend(chunk)
-
-                        # Safety: prevent unbounded buffer growth.
-                        if len(stream_state["sse_buffer"]) > MAX_SSE_BUFFER_SIZE:
-                            logger.error(
-                                "SSE buffer exceeded maximum size (%d bytes), "
-                                "truncating to prevent memory exhaustion",
-                                MAX_SSE_BUFFER_SIZE,
-                            )
-                            # Keep the most recent half so an in-flight
-                            # event is more likely to survive.
-                            tail = bytes(stream_state["sse_buffer"][-MAX_SSE_BUFFER_SIZE // 2 :])
-                            stream_state["sse_buffer"] = bytearray(tail)
-
-                        # Always stream immediately — buffering breaks
-                        # real-time clients (LangGraph, LangChain, etc.)
-                        yield chunk
+                        buffer = stream_state["sse_buffer"]
+                        previous = len(buffer)
+                        buffer.extend(chunk)
+                        if responses_post:
+                            # Never terminate an unfinished upstream event with our
+                            # own error separator. It could dispatch a truncated
+                            # response.completed as success. Only hold the tail.
+                            if len(buffer) > MAX_SSE_BUFFER_SIZE:
+                                raise ValueError("Responses SSE event exceeds buffer limit")
+                            start = max(0, previous - 3)
+                            lf = buffer.rfind(b"\n\n", start)
+                            crlf = buffer.rfind(b"\r\n\r\n", start)
+                            end = max(lf + 2 if lf >= 0 else 0, crlf + 4 if crlf >= 0 else 0)
+                            if not end:
+                                continue
+                            frame = chunk if not previous and end == len(chunk) else bytes(buffer[:end])
+                            usage = self._parse_sse_usage_from_buffer(stream_state, provider)
+                            terminal = stream_state.get("responses_terminal")
+                            if terminal in {"error", "response.failed"}:
+                                stream_state["failure_status"] = 502
+                            completed_normally = terminal == "response.completed"
+                            yield frame
+                        else:
+                            if len(buffer) > MAX_SSE_BUFFER_SIZE:
+                                logger.error("SSE buffer exceeded maximum size (%d bytes)", MAX_SSE_BUFFER_SIZE)
+                                stream_state["sse_buffer"] = buffer[-MAX_SSE_BUFFER_SIZE // 2 :]
+                            yield chunk
+                            usage = self._parse_sse_usage_from_buffer(stream_state, provider)
 
                         if _codex_wire_debug:
                             capture_codex_wire_debug(
@@ -1528,8 +1584,6 @@ class StreamingMixin:
                                 )
                                 memory_enabled = False
 
-                        # Parse complete SSE events from buffer
-                        usage = self._parse_sse_usage_from_buffer(stream_state, provider)
                         if usage:
                             if "input_tokens" in usage:
                                 stream_state["input_tokens"] = usage["input_tokens"]
@@ -1551,6 +1605,18 @@ class StreamingMixin:
                                 stream_state["cache_creation_ephemeral_1h_input_tokens"] = usage[
                                     "cache_creation_ephemeral_1h_input_tokens"
                                 ]
+
+                if responses_post:
+                    terminal = stream_state.get("responses_terminal")
+                    if not terminal:
+                        logger.error(
+                            "[%s] Responses ended before terminal event phase=body bytes=%d",
+                            request_id, stream_state["total_bytes"],
+                        )
+                        yield _responses_failure_sse(
+                            stream_state, "upstream_eof", "Responses upstream ended before completion"
+                        )
+                        return
 
                 # Memory tool handling after stream completes
                 # Chunks were already yielded in real-time above, so we only
@@ -1632,7 +1698,9 @@ class StreamingMixin:
                         status_code=upstream_response.status_code,
                         metadata={"total_bytes": stream_state["total_bytes"]},
                     )
-                completed_normally = True
+                completed_normally = (
+                    not responses_post or stream_state.get("responses_terminal") == "response.completed"
+                )
 
             except httpx.HTTPStatusError as e:
                 logger.error(
@@ -1640,7 +1708,12 @@ class StreamingMixin:
                     request_id,
                     e.response.status_code,
                 )
-                yield e.response.content
+                if not responses_post:
+                    yield e.response.content
+                elif not stream_state.get("responses_terminal"):
+                    yield _responses_failure_sse(
+                        stream_state, "upstream_http_error", "Responses upstream returned an HTTP error"
+                    )
             except Exception as error:
                 phase = transport_phase(error, "read")
                 error_type = type(error).__name__
@@ -1650,6 +1723,18 @@ class StreamingMixin:
                     phase,
                     error_type,
                 )
+                if responses_post:
+                    # A reset after the terminal event must never append a second outcome.
+                    terminal = stream_state.get("responses_terminal")
+                    if terminal:
+                        return
+                    timeout = isinstance(error, httpx.TimeoutException)
+                    yield _responses_failure_sse(
+                        stream_state,
+                        "upstream_timeout" if timeout else "upstream_read_error",
+                        f"Responses upstream interrupted during streaming ({error_type})",
+                    )
+                    return
                 is_connect_error = isinstance(
                     error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
                 )
@@ -1716,6 +1801,29 @@ class StreamingMixin:
                         {"type": "headroom_pending_messages", "messages": pending_messages}
                     )
                     yield f"event: headroom_pending_messages\ndata: {pending_event}\n\n".encode()
+
+        if responses_post:
+            import anyio
+
+            # ASGI can disconnect while sending response.start. In that case
+            # the async generator never enters its own try/finally block.
+            cleanup = self._cleanup_mid_turn_stream
+
+            class ResponsesStream(StreamingResponse):
+                async def __call__(self, scope, receive, send):
+                    try:
+                        await super().__call__(scope, receive, send)
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            if stream_state.get("iterator_started"):
+                                await self.body_iterator.aclose()
+                            else:
+                                cleanup(session_key)
+                                await upstream_response.aclose()
+
+            return ResponsesStream(
+                generate(), media_type="text/event-stream", headers=forwarded_headers
+            )
 
         return StreamingResponse(
             generate(),

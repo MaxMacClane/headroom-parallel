@@ -92,8 +92,16 @@ def test_openai_sse_records_provenance_and_preserves_bytes(data, source, tokens,
             request=httpx.Request("POST", "https://test.invalid/v1/responses"),
         )
         proxy.http_client.send = AsyncMock(return_value=upstream)
-        response = await open_responses_stream(proxy)
-        assert b"".join([chunk async for chunk in response.body_iterator]) == data
+        path = "/v1/chat/completions" if b'"choices"' in data else "/v1/responses"
+        response = await open_responses_stream(proxy, path)
+        wire = b"".join([chunk async for chunk in response.body_iterator])
+        if data.endswith(b'"response":'):
+            assert wire.startswith(data.rsplit(b"data:", 1)[0] + b"event: response.failed")
+            assert b"response.completed" not in wire
+            proxy.metrics.record_failed.assert_awaited_once()
+            proxy.cost_tracker.record_tokens.assert_not_called()
+            return
+        assert wire == data
         (entry,) = proxy.logger.get_recent(10)
         assert entry["output_tokens"] == tokens
         assert entry["output_tokens_source"] == source

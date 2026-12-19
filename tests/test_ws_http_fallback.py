@@ -217,8 +217,8 @@ class TestWsHttpFallback:
 
         assert len(ws.sent_texts) == 1
         event = json.loads(ws.sent_texts[0])
-        assert event["type"] == "error"
-        assert event["error"]["message"] == "HTTP fallback failed (ConnectionError)"
+        assert event["type"] == "response.failed"
+        assert event["response"]["error"]["message"] == "HTTP fallback failed (ConnectionError)"
 
     def test_fallback_retries_connect_timeout(self):
         """HTTP fallback should retry transient connect timeouts."""

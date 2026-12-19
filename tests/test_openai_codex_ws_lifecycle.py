@@ -477,6 +477,7 @@ async def test_ws_first_frame_compression_uses_bounded_executor(monkeypatch):
     client_ws = _FakeWebSocket(frames=[_first_frame()])
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
+    monkeypatch.delenv("HEADROOM_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
     expected_timeout = getattr(
         openai_module,
@@ -521,6 +522,7 @@ async def test_ws_first_frame_timeout_uses_timeout_reason(caplog, monkeypatch, i
     client_ws = _FakeWebSocket(frames=[frame])
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
+    monkeypatch.delenv("HEADROOM_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
     monkeypatch.setattr(
         openai_module,
@@ -562,6 +564,7 @@ async def test_ws_first_frame_non_timeout_exception_keeps_generic_reason(
     client_ws = _FakeWebSocket(frames=[_first_frame()])
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
+    monkeypatch.delenv("HEADROOM_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
     monkeypatch.setattr(
         openai_module,
@@ -598,6 +601,7 @@ async def test_ws_later_frame_timeout_records_failed_frame(caplog, monkeypatch):
     )
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
+    monkeypatch.delenv("HEADROOM_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
     monkeypatch.setattr(
         openai_module,

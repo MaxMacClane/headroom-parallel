@@ -42,7 +42,7 @@ def test_ws_upstream_failure_is_diagnosable_and_next_request_recovers(failure, c
             assert len(upstream.sent) == 1
             if expected_code == 1011:
                 assert len(ws.sent_text) == 1
-                assert json.loads(ws.sent_text[0])["type"] == "error"
+                assert json.loads(ws.sent_text[0])["type"] == "response.failed"
             else:
                 assert ws.sent_text == [COMPLETED]
 
@@ -66,7 +66,7 @@ def test_stream_read_failure_hides_exception_and_recovers(caplog):
         response = await open_responses_stream(proxy)
         data = b"".join([chunk async for chunk in response.body_iterator])
         assert data.count(b'"delta":"prefix"') == 1
-        assert b"event: error" in data
+        assert b"event: response.failed" in data
         assert PRIVATE_MARKER.encode() not in data
         first.aclose.assert_awaited_once()
         response = await open_responses_stream(proxy)
@@ -91,8 +91,11 @@ def test_malformed_residual_sse_does_not_raise_during_cleanup(caplog):
             ]
         )
         response = await open_responses_stream(proxy)
-        assert b"".join([c async for c in response.body_iterator]) == wire
-        assert proxy.logger.get_recent(10)[0]["output_tokens_source"] == "unknown"
+        delivered = b"".join([c async for c in response.body_iterator])
+        assert delivered.startswith(b"event: response.failed")
+        assert wire not in delivered
+        proxy.metrics.record_failed.assert_awaited_once()
+        proxy.metrics.record_request.assert_not_awaited()
         response = await open_responses_stream(proxy)
         assert COMPLETED.encode() in b"".join([c async for c in response.body_iterator])
 
@@ -185,7 +188,7 @@ def test_ws_failure_after_first_completed_turn_reports_pending_second_turn(caplo
         with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(upstream)}):
             await asyncio.wait_for(handler.handle_openai_responses_ws(ws), 2)
         assert ws.sent_text[0] == COMPLETED
-        assert json.loads(ws.sent_text[1])["type"] == "error"
+        assert json.loads(ws.sent_text[1])["type"] == "response.failed"
         assert ws.close_code == 1011
         assert handler.ws_sessions.active_count() == 0
 

@@ -72,9 +72,9 @@ def test_ws_handshake_retries_or_falls_back(status, attempts, fallback_calls):
     asyncio.run(exercise())
 
 
-async def open_responses_stream(proxy):
+async def open_responses_stream(proxy, path="/v1/responses"):
     return await proxy._stream_response(
-        url="https://test.invalid/v1/responses",
+        url="https://test.invalid" + path,
         headers={},
         body={"model": "gpt-5.4", "input": "synthetic", "stream": True},
         provider="openai",
@@ -103,16 +103,24 @@ async def open_responses_stream(proxy):
 def test_stream_replays_only_known_unprocessed_requests(error, retry):
     async def exercise():
         proxy = _mock_proxy()
+        proxy.metrics = AsyncMock()
+        del proxy._parse_sse_usage_from_buffer  # Exercise the real terminal detector.
         good = _good_stream_response([b'data: {"type":"response.completed"}\n\n'])
         proxy.http_client.send = AsyncMock(side_effect=[error, good])
         initial = await open_responses_stream(proxy)
-        body = b"".join([chunk async for chunk in initial.body_iterator])
+        if retry:
+            body = b"".join([chunk async for chunk in initial.body_iterator])
+        else:
+            assert initial.status_code == (504 if isinstance(error, httpx.ReadTimeout) else 502)
+            body = initial.body
+            assert json.loads(body)["error"]["code"]
+            proxy.metrics.record_failed.assert_awaited_once()
         assert proxy.http_client.send.await_count == (2 if retry else 1)
         assert (b"response.completed" in body) is retry
         if not retry:
             recovered = await open_responses_stream(proxy)
             delivered = b"".join([chunk async for chunk in recovered.body_iterator])
-            assert b"response.completed" in delivered
+            assert b"response.completed" in delivered and b"response.failed" not in delivered
             assert proxy.http_client.send.await_count == 2
 
     asyncio.run(exercise())
@@ -133,7 +141,7 @@ def test_http_fallback_never_replays_after_headers(error):
     assert handler.http_client.stream.call_count == 1
     assert [json.loads(event)["type"] for event in ws.sent_texts] == [
         "response.output_text.delta",
-        "error",
+        "response.failed",
     ]
     assert ws.closed
 
@@ -255,6 +263,8 @@ def test_stale_http2_pool_connection_recovers_on_next_request():
 
     async def exercise():
         proxy = _mock_proxy()
+        proxy.metrics = AsyncMock()
+        del proxy._parse_sse_usage_from_buffer
         proxy.config.request_timeout_seconds = 2
         transport = httpx.AsyncHTTPTransport(http2=True)
         transport._pool = httpcore.AsyncConnectionPool(http2=True, network_backend=Network())
@@ -262,7 +272,11 @@ def test_stale_http2_pool_connection_recovers_on_next_request():
             proxy.http_client = client
             for expected in (b"response.completed", b"connection_error", b"response.completed"):
                 response = await open_responses_stream(proxy)
-                payload = b"".join([part async for part in response.body_iterator])
+                if expected == b"connection_error":
+                    assert response.status_code == 502
+                    payload = response.body
+                else:
+                    payload = b"".join([part async for part in response.body_iterator])
                 assert expected in payload
         assert accepted == [(1, 1), (1, 3), (2, 1)]
         assert len(network_connections) == 2
@@ -277,6 +291,8 @@ def test_stream_disconnect_delivers_prefix_once_then_error():
 
     async def exercise():
         proxy = _mock_proxy()
+        proxy.metrics = AsyncMock()
+        del proxy._parse_sse_usage_from_buffer
         proxy.config.request_timeout_seconds = 2
         upstream = _good_stream_response([])
         upstream.aiter_bytes = broken
@@ -284,7 +300,7 @@ def test_stream_disconnect_delivers_prefix_once_then_error():
         response = await open_responses_stream(proxy)
         content = b"".join([part async for part in response.body_iterator])
         assert content.count(b'"delta":"prefix"') == 1
-        assert b"event: error" in content
+        assert b"event: response.failed" in content
         assert proxy.http_client.send.await_count == 1
 
     asyncio.run(exercise())

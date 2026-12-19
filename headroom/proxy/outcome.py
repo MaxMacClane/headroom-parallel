@@ -217,6 +217,7 @@ class RequestOutcome:
         pipeline_timing: dict[str, float] | None = None,
         waste_signals: dict[str, int] | None = None,
         original_messages: list[dict] | None = None,
+        status_code: int = 200,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
         finalize. Three streaming finalizers
@@ -282,6 +283,7 @@ class RequestOutcome:
             log_compressed_messages = None
 
         return cls(
+            status_code=status_code,
             request_id=request_id,
             provider=provider,
             model=model,

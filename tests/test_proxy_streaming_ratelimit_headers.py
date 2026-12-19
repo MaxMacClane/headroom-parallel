@@ -318,10 +318,9 @@ class TestStreamingRatelimitHeaderForwarding:
         assert result.body == b'{"error":{"message":"capacity exhausted"}}'
         assert result.headers.get("content-encoding") is None
         fake_logger.warning.assert_any_call(
-            "[%s] Forwarding upstream streaming error status=%s url=%s",
+            "[%s] Forwarding upstream streaming error status=%s",
             "test-http-error",
             503,
-            "https://api.anthropic.com/v1/messages",
         )
         proxy.metrics.record_request.assert_awaited_once()
         proxy.cost_tracker.record_tokens.assert_called_once()
@@ -366,11 +365,10 @@ class TestStreamingRatelimitHeaderForwarding:
         assert result.headers.get("content-type") == "application/json"
         assert b"Failed to read upstream error response body" in result.body
         fake_logger.warning.assert_any_call(
-            "[%s] Failed reading upstream error body status=%s url=%s error=%s",
+            "[%s] Failed reading upstream error body status=%s error=%s",
             "test-http-error-read-fail",
             502,
-            "https://api.anthropic.com/v1/messages",
-            mock_response.aread.side_effect,
+            "RuntimeError",
         )
         mock_response.aclose.assert_awaited_once()
 
@@ -416,7 +414,8 @@ class TestStreamingRatelimitHeaderForwarding:
         assert "event: error" in raw
         error_data = json.loads(raw.split("data: ")[1].strip())
         assert error_data["error"]["type"] == "connection_error"
-        assert "Connection refused" in error_data["error"]["message"]
+        assert "Connection refused" not in error_data["error"]["message"]
+        assert "ConnectError" in error_data["error"]["message"]
 
     @pytest.mark.asyncio
     async def test_connect_timeout_retries_before_returning_stream(self):
