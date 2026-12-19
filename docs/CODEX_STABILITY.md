@@ -313,3 +313,51 @@ cache hit rates and recurrence of long timeouts remain unmeasured.
 The selected regression suites passed 504 tests with the local profile and
 501 under defaults. Each skipped 14 API-key cases and one pending WebSocket
 performance fixture. Deployment and port changes remain separate decisions.
+
+## R13 operational trial on macOS, 2026-12-19
+
+### Русский
+
+На отдельном экземпляре `034d3702` включили адаптивный Zstandard. Сохранили
+локальную модель Kompress ONNX, пять слотов, пять исполнителей и прежние
+временные бюджеты. Провайдер Codex и MCP настроены на один экземпляр.
+Предыдущая сборка `37e6c795` оставлена для возврата. Повторный запуск из
+чистого окружения подключился к уже работающему процессу. Перезагрузку Mac
+пока не проверяли.
+
+Проверили готовность модели, вызов MCP `headroom_stats` и один синтетический
+ход Codex через реальный ChatGPT. Получены HTTP 200, ответ OK и завершение хода.
+Измерения приведены ниже. Этот запрос исключается из статистики обычной работы.
+Результаты рабочих сессий пока не подведены.
+
+### English
+
+An isolated installation of `034d3702` now runs the adaptive upload experiment.
+The local ONNX model, five Kompress slots, five executor workers and time
+budgets match the previous profile. Codex and MCP were configured together
+after checking a backup and exercising both rollback routes on a temporary
+copy. The earlier `37e6c795` process stayed available. A second launch from a
+clean environment reused the running instance. A full reboot remains untested.
+
+The readiness check and MCP `headroom_stats` call passed. A single synthetic
+Codex CLI turn through the installed proxy and ChatGPT returned HTTP 200,
+the expected text and a completed turn. Repeated padding exercised the
+transport threshold. Semantic token count was unchanged on this input.
+
+| Installed build check | Result |
+|---|---:|
+| Final JSON before HTTP encoding | 149,371 B |
+| Zstandard body | 11,689 B |
+| Encoding including scheduling | 0.34 ms |
+| Proxy time to first byte | 1,063 ms |
+| Proxy turn duration | 2,459 ms |
+| End-to-end CLI duration | 4.17 s |
+
+### Field measurements pending
+
+Exclude the synthetic turn above. For the working sessions, record the
+observed concurrency, time window, number of Responses POSTs, number encoded,
+total pre-encoding and wire bytes including plain requests, encoding cost,
+upload and first-byte latency, cache reads, terminal outcomes and worker
+recovery. Report missing samples and retries separately. Keep raw logs,
+prompts, session identifiers, authentication and workstation paths private.

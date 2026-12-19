@@ -15,6 +15,8 @@
 
 **Эксперимент R13.** В этой ветке Headroom оценивает размер JSON после Kompress и скорость отправки. Для подходящих запросов к ChatGPT он может применить Zstandard. Сжатие выключено по умолчанию. Сервер принял оба варианта на синтетических данных. [Пороги, измерения и ограничения](docs/CODEX_STABILITY.md#r13-adaptive-zstandard).
 
+**19 декабря 2026.** Начали эксплуатационную проверку R13 на macOS. [Контрольный запрос и план измерений](docs/CODEX_STABILITY.md#r13-operational-trial-on-macos-2026-12-19).
+
 **Исходная версия.** [Снимок R1–R9](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) фиксирует локальную сборку до исправления обрывов потока. При повторном сбое начните с [профиля запуска, истории изменений и порядка диагностики](docs/CODEX_STABILITY.md). Сверьте версию запущенного прокси с веткой.
 
 ## English
@@ -31,6 +33,8 @@ branch contains our changes, developed with assistance from Codex. The original 
 **R10–R12 candidate.** We fixed interrupted SSE streams, pre-header failures and WebSocket turn accounting. Large-request telemetry now runs in the worker pool. Experimental HTTP Zstandard encoding is off by default. See the [isolated results and limitations](docs/CODEX_STABILITY.md#r10-responses-stream-boundaries).
 
 **R13 experiment.** This branch evaluates the JSON size after Kompress and estimates upload speed before choosing Zstandard for ChatGPT. The feature is off by default. ChatGPT accepted both formats with synthetic input. See [thresholds, measurements and limits](docs/CODEX_STABILITY.md#r13-adaptive-zstandard).
+
+**December 19, 2026.** The R13 macOS field trial has started. [Installed proxy checks and measurement plan](docs/CODEX_STABILITY.md#r13-operational-trial-on-macos-2026-12-19).
 
 **Baseline.** The [R1–R9 snapshot](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) preserves the local build before the stream disconnect fixes. If a disconnect recurs, start with the [launch profile, change history and diagnostic steps](docs/CODEX_STABILITY.md). Compare the running build with this branch.
 
