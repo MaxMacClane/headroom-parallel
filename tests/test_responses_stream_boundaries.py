@@ -289,3 +289,38 @@ async def test_fallback_split_multiline_sse_and_late_bytes():
     )
     assert ws.closed
     assert [json.loads(x) for x in ws.sent_texts] == [json.loads(DONE)]
+
+
+@pytest.mark.asyncio
+async def test_terminal_releases_idle_connection_without_waiting_for_eof():
+    class Idle(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield event(DONE)
+            await asyncio.Event().wait()
+
+    proxy = proxy_fixture()
+    upstream = httpx.Response(
+        200, stream=Idle(), request=httpx.Request("POST", "https://test.invalid/v1/responses")
+    )
+    proxy.http_client.send = AsyncMock(return_value=upstream)
+    response = await open_responses_stream(proxy)
+    assert await asyncio.wait_for(asgi_result(response), 0.5) == (200, event(DONE))
+    assert upstream.is_closed and not proxy._active_streams
+    proxy.metrics.record_request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["response.failed", "response.cancelled", "error"])
+async def test_ws_memory_never_marks_failed_turn_completed(kind):
+    from tests.test_codex_ws_per_frame_memory import _MemoryHandler, _turn
+
+    h = _DummyOpenAIHandler()
+    h.memory_handler = _MemoryHandler()
+    ws = _FakeWebSocket(frames=[_turn("synthetic")], hold_after_initial=True)
+    end = json.dumps({"type": kind, "response": {"id": "synthetic"}})
+    server = _FakeUpstream([CREATED, end])
+    with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(server)}):
+        await asyncio.wait_for(h.handle_openai_responses_ws(ws), 2)
+    assert ws.sent_text == [CREATED, end]
+    assert h.metrics.termination_causes == ["upstream_disconnect"]
+    assert h.ws_sessions.active_count() == h.metrics.active_relay_tasks == 0

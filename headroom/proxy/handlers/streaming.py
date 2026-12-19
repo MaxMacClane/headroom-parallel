@@ -1538,7 +1538,9 @@ class StreamingMixin:
                             end = max(lf + 2 if lf >= 0 else 0, crlf + 4 if crlf >= 0 else 0)
                             if not end:
                                 continue
-                            frame = chunk if not previous and end == len(chunk) else bytes(buffer[:end])
+                            frame = (
+                                chunk if not previous and end == len(chunk) else bytes(buffer[:end])
+                            )
                             usage = self._parse_sse_usage_from_buffer(stream_state, provider)
                             terminal = stream_state.get("responses_terminal")
                             if terminal in {"error", "response.failed"}:
@@ -1547,7 +1549,9 @@ class StreamingMixin:
                             yield frame
                         else:
                             if len(buffer) > MAX_SSE_BUFFER_SIZE:
-                                logger.error("SSE buffer exceeded maximum size (%d bytes)", MAX_SSE_BUFFER_SIZE)
+                                logger.error(
+                                    "SSE buffer exceeded maximum size (%d bytes)", MAX_SSE_BUFFER_SIZE
+                                )
                                 stream_state["sse_buffer"] = buffer[-MAX_SSE_BUFFER_SIZE // 2 :]
                             yield chunk
                             usage = self._parse_sse_usage_from_buffer(stream_state, provider)
@@ -1606,9 +1610,13 @@ class StreamingMixin:
                                     "cache_creation_ephemeral_1h_input_tokens"
                                 ]
 
+                        # The SSE terminal ends this POST even when the peer
+                        # leaves the HTTP body open. Release the transport now.
+                        if responses_post and stream_state.get("responses_terminal"):
+                            break
+
                 if responses_post:
-                    terminal = stream_state.get("responses_terminal")
-                    if not terminal:
+                    if not stream_state.get("responses_terminal"):
                         logger.error(
                             "[%s] Responses ended before terminal event phase=body bytes=%d",
                             request_id, stream_state["total_bytes"],

@@ -6875,11 +6875,9 @@ class OpenAIHandlerMixin:
                                         decided = True
                                 for buf in event_buffer:
                                     await websocket.send_text(buf)
-                                event_buffer.clear()
-                                await _record_ws_response_metrics()
+                                if event_type == "response.completed":
+                                    await _record_ws_response_metrics()
                                 _reset()
-                                response_completed_seen = True
-
                                 continue
 
                                 # --- Phase 2a: Suppress mode (memory response) ---
