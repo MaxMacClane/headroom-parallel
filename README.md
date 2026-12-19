@@ -11,7 +11,9 @@
 - **Защита соединений.** Прокси отслеживает смену сессии AmneziaWG, ограничивает повторные попытки и сохраняет привязку к VPN при переходе с WebSocket на HTTP.
 - **Кеш и диагностика.** Мы доработали кеш метаданных моделей, учёт токенов в SSE, обработку ошибок и расчёт стоимости при отсутствии тарифа.
 
-**Состояние ветки.** [Снимок R1–R9](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) фиксирует локальную сборку до исправления обрывов потока. При повторном сбое начните с [профиля запуска, истории изменений и порядка диагностики](docs/CODEX_STABILITY.md). Сверьте версию запущенного прокси с веткой.
+**Кандидат R10–R12.** Исправили обработку обрыва SSE, ошибок до заголовков и завершения хода WebSocket. Перенесли расчёт статистики больших запросов в пул исполнителей. Экспериментальное сжатие HTTP через Zstandard выключено по умолчанию. [Результаты стенда и ограничения](docs/CODEX_STABILITY.md#r10-responses-stream-boundaries). Проверка с реальным сервером ChatGPT ещё предстоит.
+
+**Исходная версия.** [Снимок R1–R9](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) фиксирует локальную сборку до исправления обрывов потока. При повторном сбое начните с [профиля запуска, истории изменений и порядка диагностики](docs/CODEX_STABILITY.md). Сверьте версию запущенного прокси с веткой.
 
 ## English
 
@@ -24,7 +26,9 @@ branch contains our changes, developed with assistance from Codex. The original 
 - **Connection handling.** The proxy detects AmneziaWG session changes, bounds retries and keeps VPN binding in place during WebSocket-to-HTTP fallback.
 - **Caching and diagnostics.** We updated the model metadata cache, SSE token accounting, error handling and cost estimates for models without published rates.
 
-**Branch status.** The [R1–R9 snapshot](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) preserves the local build before the stream disconnect fixes. If a disconnect recurs, start with the [launch profile, change history and diagnostic steps](docs/CODEX_STABILITY.md). Compare the running build with this branch.
+**R10–R12 candidate.** We fixed interrupted SSE streams, pre-header failures and WebSocket turn accounting. Large-request telemetry now runs in the worker pool. Experimental HTTP Zstandard encoding is off by default. See the [isolated results and limitations](docs/CODEX_STABILITY.md#r10-responses-stream-boundaries). Live ChatGPT validation is still pending.
+
+**Baseline.** The [R1–R9 snapshot](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) preserves the local build before the stream disconnect fixes. If a disconnect recurs, start with the [launch profile, change history and diagnostic steps](docs/CODEX_STABILITY.md). Compare the running build with this branch.
 
 ---
 
