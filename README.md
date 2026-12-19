@@ -1,4 +1,32 @@
-> **Local macOS branch** · [Codex stability, launch profile, recovery points and test history](docs/CODEX_STABILITY.md)
+# Headroom Parallel
+
+## Русский
+
+[MaxMacClane](https://github.com/MaxMacClane) ведёт этот форк для работы с OpenAI Codex на macOS.
+В основе — [Headroom от Headroom Labs и участников проекта](https://github.com/headroomlabs-ai/headroom).
+Ветка [`codex/headroom-stability`](https://github.com/MaxMacClane/headroom-parallel/tree/codex/headroom-stability)
+содержит наши изменения, подготовленные при участии Codex. Ниже после английского описания сохранён README авторов Headroom.
+
+- **Параллельное сжатие.** Профиль запуска задаёт пять слотов Kompress и пять исполнителей. На блок отводится 3,5 с, на сжатие запроса Codex — до 20 с для WebSocket и до 30 с для HTTP.
+- **Защита соединений.** Прокси отслеживает смену сессии AmneziaWG, ограничивает повторные попытки и сохраняет привязку к VPN при переходе с WebSocket на HTTP.
+- **Кеш и диагностика.** Мы доработали кеш метаданных моделей, учёт токенов в SSE, обработку ошибок и расчёт стоимости при отсутствии тарифа.
+
+**Состояние ветки.** [Снимок R1–R9](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) фиксирует локальную сборку до исправления обрывов потока. При повторном сбое начните с [профиля запуска, истории изменений и порядка диагностики](docs/CODEX_STABILITY.md). Сверьте версию запущенного прокси с веткой.
+
+## English
+
+[MaxMacClane](https://github.com/MaxMacClane) maintains this fork for OpenAI Codex on macOS.
+It builds on [Headroom by Headroom Labs and its contributors](https://github.com/headroomlabs-ai/headroom).
+The [`codex/headroom-stability`](https://github.com/MaxMacClane/headroom-parallel/tree/codex/headroom-stability)
+branch contains our changes, developed with assistance from Codex. The original Headroom README follows this introduction.
+
+- **Parallel compression.** The launch profile sets five Kompress slots and five executor workers. Each block has a 3.5-second budget. Codex request compression gets up to 20 seconds over WebSocket and 30 seconds over HTTP.
+- **Connection handling.** The proxy detects AmneziaWG session changes, bounds retries and keeps VPN binding in place during WebSocket-to-HTTP fallback.
+- **Caching and diagnostics.** We updated the model metadata cache, SSE token accounting, error handling and cost estimates for models without published rates.
+
+**Branch status.** The [R1–R9 snapshot](https://github.com/MaxMacClane/headroom-parallel/commit/f6362b35c25384fc0ce5d63484fccd44d54ed073) preserves the local build before the stream disconnect fixes. If a disconnect recurs, start with the [launch profile, change history and diagnostic steps](docs/CODEX_STABILITY.md). Compare the running build with this branch.
+
+---
 
 <div align="center"><pre>
   ██╗  ██╗███████╗ █████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗
